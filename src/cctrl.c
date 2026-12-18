@@ -297,7 +297,7 @@ void cctrlAddBuiltinFunctions(Cctrl *cc) {
 }
 
 Cctrl *ccMacroProcessor(Map *macro_defs) {
-    Cctrl *cc = (Cctrl *)malloc(sizeof(Cctrl));
+    Cctrl *cc = (Cctrl *)calloc(1, sizeof(Cctrl));
     cc->macro_defs = macro_defs;
     cc->strs = mapNew(32, &map_ast_type);
     cc->ast_list = NULL;
@@ -316,7 +316,7 @@ Cctrl *ccMacroProcessor(Map *macro_defs) {
 
 /* Instantiate a new compiler control struct */
 Cctrl *cctrlNew(enum CliTarget target) {
-    Cctrl *cc = (Cctrl *)malloc(sizeof(Cctrl));
+    Cctrl *cc = (Cctrl *)calloc(1, sizeof(Cctrl));
 
     cc->flags = 0;
     cc->file_map = mapNew(16, &map_u32_to_aostr_type);

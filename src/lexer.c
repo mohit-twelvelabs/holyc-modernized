@@ -3060,7 +3060,12 @@ static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l);
 
 Lexeme *lexToken(Map *macro_defs, Lexer *l) {
     Lexeme *t = lexTokenInner(macro_defs, l);
-    if (t && lexInC(l)) t->pp_flags |= LEXEME_FROM_C;
+    if (t) {
+        /* Assigned both ways: a macro body's lexemes may be handed out
+         * again, from a file of the other kind */
+        if (lexInC(l)) t->pp_flags |= LEXEME_FROM_C;
+        else t->pp_flags &= ~LEXEME_FROM_C;
+    }
     return t;
 }
 
