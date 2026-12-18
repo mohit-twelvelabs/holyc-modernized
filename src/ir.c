@@ -2302,6 +2302,21 @@ IrValue *irExpr(IrCtx *ctx, Ast *ast) {
             irLowerCompoundLiteralInit(ctx, ast);
             return irExpr(ctx, ast->declvar);
 
+        case AST_SEQ: {
+            /* Parts may declare hidden locals: those are statements */
+            IrValue *last = NULL;
+            listForEach(ast->stms) {
+                Ast *part = (Ast *)it->value;
+                if (part->kind == AST_DECL) {
+                    irLowerAst(ctx, part);
+                    last = NULL;
+                } else {
+                    last = irExpr(ctx, part);
+                }
+            }
+            return last;
+        }
+
         case AST_BINOP: {
             if (astIsBinOpKind(ast, AST_BIN_OP_ASSIGN) ||
                     irBinOpIsCompoundAssign(ast->binop)) {
@@ -3141,6 +3156,7 @@ void irLowerAst(IrCtx *ctx, Ast *ast) {
         case AST_LVAR:
             break;
 
+        case AST_SEQ:
         case AST_COMPOUND_LIT:
         case AST_TERNARY:
         case AST_BINOP: {
@@ -3332,6 +3348,13 @@ static void irEscapeWalk(Ast *ast, Set *escape) {
 
         case AST_CAST: {
             irEscapeWalk(ast->operand, escape);
+            return;
+        }
+
+        case AST_SEQ: {
+            listForEach(ast->stms) {
+                irEscapeWalk((Ast *)it->value, escape);
+            }
             return;
         }
 

@@ -5,7 +5,7 @@ CFLAGS         ?= '-Wextra -Wall -Wpedantic'
 
 default: all
 
-.PHONY: all unit-test jit-unit-test machine-test lsp-test
+.PHONY: all unit-test jit-unit-test cdiff-test machine-test lsp-test
 
 # To add sqlite3 support add -DHCC_LINK_SQLITE3=1 to the below like so:
 #```
@@ -42,6 +42,11 @@ unit-test:
 
 jit-unit-test:
 	./src/tests/run.sh --jit
+
+# Differential: each src/tests/cdiff/*.c is built by cc and by hcc
+# (AOT, -jit, -O) and must print the same and exit the same.
+cdiff-test:
+	./src/tests/cdiff/run.sh
 
 # The assembler, encoders and machine IR, tested on their own.
 machine-test:

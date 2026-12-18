@@ -1417,12 +1417,8 @@ static Ast *parseBitfieldRead(Cctrl *cc, AstBitfield *bf) {
     return v;
 }
 
-/* `unit = (unit & ~(mask << off)) | ((value & mask) << off)`. Its value
- * is the whole unit rather than the field: fine as a statement, which
- * is how bitfield assignments are written. The unit's address is
- * worked out twice, so `p++->f = 1` would step p twice. */
-Ast *parseBitfieldWrite(Cctrl *cc, Ast *lhs, Ast *value) {
-    AstBitfield *bf = lhs->bitfield;
+/* `unit = (unit & ~(mask << off)) | ((value & mask) << off)` */
+static Ast *parseBitfieldStore(Cctrl *cc, AstBitfield *bf, Ast *value) {
     u64 mask = parseBitMask(bf->width);
     u64 keep = ~(mask << bf->offset);
     if (bf->width >= 64) keep = 0;
@@ -1441,12 +1437,72 @@ Ast *parseBitfieldWrite(Cctrl *cc, Ast *lhs, Ast *value) {
                                astCast(merged, bf->unit->type));
 }
 
-/* `s.f++`, `--s.f` and friends: `s.f = s.f +/- 1` */
-Ast *parseBitfieldIncDec(Cctrl *cc, Ast *lhs, AstUnOp op) {
-    AstBinOp bop = (op == AST_UN_OP_PRE_INC || op == AST_UN_OP_POST_INC)
-                   ? AST_BIN_OP_ADD : AST_BIN_OP_SUB;
-    Ast *next = parseCreateBinaryOp(cc, bop, lhs, astI64Type(1));
-    return parseBitfieldWrite(cc, lhs, next);
+/* What a field holds once `v` is stored in it: v cut to the field's
+ * width, sign-extended if the field is signed */
+static Ast *parseBitfieldTruncate(Cctrl *cc, AstBitfield *bf, Ast *v) {
+    if (bf->width >= 64) return v;
+    if (bf->issigned) {
+        int sh = 64 - bf->width;
+        v = parseCreateBinaryOp(cc, AST_BIN_OP_SHL, v, parseBitLit(sh));
+        return parseCreateBinaryOp(cc, AST_BIN_OP_SHR, v, parseBitLit(sh));
+    }
+    return parseCreateBinaryOp(cc, AST_BIN_OP_BIT_AND, v,
+                               parseBitLit(parseBitMask(bf->width)));
+}
+
+static Ast *parseHiddenLocal(Cctrl *cc, AstType *type, const char *what) {
+    static int hidden_id = 0;
+    char name[48];
+    int len = snprintf(name, sizeof(name), "__%s%d", what, hidden_id++);
+    Ast *var = astLVar(type, name, len);
+    listAppend(cc->tmp_locals, var);
+    return var;
+}
+
+/* A write to a bitfield, as an expression with C's value:
+ *   `s.f = v`, `s.f op= v`  -> the field's new value
+ *   `++s.f`, `--s.f`        -> the new value      (is_assign 0, rhs 1)
+ *   `s.f++`, `s.f--`        -> the old value      (yield_old)
+ * The unit's address is taken ONCE into a hidden local, so
+ * `a[i++].f = 1` steps i once and `get()->f |= 1` calls get once. */
+Ast *parseBitfieldUpdate(Cctrl *cc, Ast *lhs, int is_assign, AstBinOp op,
+                         Ast *rhs, int yield_old)
+{
+    AstBitfield *bf = lhs->bitfield;
+    AstType *unit_type = bf->unit->type;
+
+    if (!cc->tmp_locals) {
+        /* File scope has no locals to hoist into; the lvalue there is a
+         * plain global, so evaluating it twice is harmless */
+        Ast *value = is_assign ? rhs : parseCreateBinaryOp(cc, op, lhs, rhs);
+        return parseBitfieldStore(cc, bf, value);
+    }
+
+    List *seq = listNew();
+    Ast *ptr = parseHiddenLocal(cc, astMakePointerType(unit_type), "bitfield_unit");
+    listAppend(seq, astDecl(ptr,
+            astUnaryOperator(astMakePointerType(unit_type),
+                             AST_UN_OP_ADDR_OF, bf->unit)));
+
+    AstBitfield *via = (AstBitfield *)malloc(sizeof(AstBitfield));
+    *via = *bf;
+    via->unit = astUnaryOperator(unit_type, AST_UN_OP_DEREF, ptr);
+
+    Ast *cur = parseBitfieldRead(cc, via);
+    cur->bitfield = NULL;
+    Ast *old = NULL;
+    if (yield_old) {
+        old = parseHiddenLocal(cc, astTypeCopy(ast_int_type), "bitfield_old");
+        listAppend(seq, astDecl(old, cur));
+        cur = old;
+    }
+    Ast *next = is_assign ? rhs : parseCreateBinaryOp(cc, op, cur, rhs);
+
+    Ast *val = parseHiddenLocal(cc, astTypeCopy(ast_int_type), "bitfield_value");
+    listAppend(seq, astDecl(val, astCast(next, ast_int_type)));
+    listAppend(seq, parseBitfieldStore(cc, via, val));
+    listAppend(seq, yield_old ? old : parseBitfieldTruncate(cc, via, val));
+    return astSeq(seq, astTypeCopy(ast_int_type));
 }
 
 Ast *parseGetClassField(Cctrl *cc, Ast *cls) {
@@ -1680,7 +1736,10 @@ Ast *parseExpr(Cctrl *cc, int prec) {
                 loggerPanic("Invalid token for unary operator; %c\n", (char)tok->i64);
             }
             if (LHS->bitfield) {
-                LHS = parseBitfieldIncDec(cc, LHS, op);
+                int post = op == AST_UN_OP_POST_INC || op == AST_UN_OP_POST_DEC;
+                int inc = op == AST_UN_OP_POST_INC || op == AST_UN_OP_PRE_INC;
+                LHS = parseBitfieldUpdate(cc, LHS, 0,
+                        inc ? AST_BIN_OP_ADD : AST_BIN_OP_SUB, astI64Type(1), post);
                 continue;
             }
             LHS = astUnaryOperator(LHS->type, op, LHS);
@@ -1748,10 +1807,8 @@ Ast *parseExpr(Cctrl *cc, int prec) {
         }
 
         if (LHS->bitfield && (tok->i64 == '=' || compound_assign)) {
-            Ast *value = compound_assign
-                ? parseCreateBinaryOp(cc, deconstructed_compound_op, LHS, RHS)
-                : RHS;
-            LHS = parseBitfieldWrite(cc, LHS, value);
+            LHS = parseBitfieldUpdate(cc, LHS, !compound_assign,
+                                      deconstructed_compound_op, RHS, 0);
             continue;
         }
 
@@ -1945,8 +2002,8 @@ Ast *parsePostFixExpr(Cctrl *cc) {
                         astKindToHumanReadable(ast), ast_str);
             }
             if (ast->bitfield) {
-                return parseBitfieldIncDec(cc, ast, tok->i64 == TK_PLUS_PLUS
-                        ? AST_UN_OP_POST_INC : AST_UN_OP_POST_DEC);
+                return parseBitfieldUpdate(cc, ast, 0, tok->i64 == TK_PLUS_PLUS
+                        ? AST_BIN_OP_ADD : AST_BIN_OP_SUB, astI64Type(1), 1);
             }
             if (tok->i64 == TK_PLUS_PLUS) {
                 return astUnaryOperator(ast->type,AST_UN_OP_POST_INC,ast);
@@ -2110,7 +2167,10 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                 cctrlRaiseException(cc, "Cannot take the address of a bitfield");
             }
             if (unary_op == AST_UN_OP_PRE_INC || unary_op == AST_UN_OP_PRE_DEC) {
-                return parseBitfieldIncDec(cc, operand, unary_op);
+                return parseBitfieldUpdate(cc, operand, 0,
+                        unary_op == AST_UN_OP_PRE_INC ? AST_BIN_OP_ADD
+                                                      : AST_BIN_OP_SUB,
+                        astI64Type(1), 0);
             }
         }
 

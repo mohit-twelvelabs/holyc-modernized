@@ -337,6 +337,11 @@ enum CliFileType cliGetFileType(char *filename, u64 filename_len) {
         return HC_SOURCE;
     } else if (tolower(*end) == 'h' && tolower(*(end-1)) == 'h' && *(end-2) == '.') {
         return HC_HEADER;
+    } else if (filename_len >= 3 && *end == 'c' && *(end-1) == '.') {
+        /* C source goes through the same front end */
+        return HC_SOURCE;
+    } else if (filename_len >= 3 && *end == 'h' && *(end-1) == '.') {
+        return HC_HEADER;
     } else if (tolower(*end) == 's' && *(end-1) == '.') {
         return HC_ASSEMBLY;
     } else if (tolower(*end) == 'o' && *(end-1) == '.') {
@@ -355,7 +360,7 @@ enum CliFileType cliGetFileType(char *filename, u64 filename_len) {
 void getASMFileName(CliArgs *args, enum CliFileType file_type, char *filename, u64 filename_len) {
     switch (file_type) {
         case HC_INVALID:
-            cliPanic("Unknown file extension, file must end with .HC, .HH or .s case insensitive. Got: %s\n", filename);
+            cliPanic("Unknown file extension, file must end with .HC, .HH, .c, .h or .s. Got: %s\n", filename);
             break;
         case HC_SOURCE:
         case HC_HEADER:

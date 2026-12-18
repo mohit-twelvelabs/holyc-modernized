@@ -143,6 +143,7 @@ typedef enum AstKind {
     AST_THROW         = 299,  /* throw(u64_value); */
     AST_TERNARY       = 300,  /* cond ? then : els */
     AST_COMPOUND_LIT  = 301,  /* (T){ ... }: declvar initialised by declinit */
+    AST_SEQ           = 302,  /* evaluate `stms` in order; the last is the value */
 } AstKind;
 
 /* @Cleanup
@@ -512,6 +513,7 @@ Ast *astString(char *str, int len, s64 real_len);
 
 /* Declarations */
 Ast *astNew(void);
+Ast *astSeq(List *exprs, AstType *type);
 Ast *astDecl(Ast *var, Ast *init);
 
 /* Symbol operators i.e: +-*&^><*/

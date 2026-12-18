@@ -476,6 +476,14 @@ int astStringDecode(const char *s, int len, char *out) {
     return o;
 }
 
+Ast *astSeq(List *exprs, AstType *type) {
+    Ast *ast = astNew();
+    ast->kind = AST_SEQ;
+    ast->stms = exprs;
+    ast->type = type;
+    return ast;
+}
+
 Ast *astString(char *str, int len, s64 real_len) {
     Ast *ast = astNew();
     ast->kind = AST_STRING;
@@ -2128,6 +2136,13 @@ void _astToString(AoStr *str, Ast *ast, int depth) {
             }
             break;
 
+        case AST_SEQ:
+            aoStrCatPrintf(str, "<sequence>\n");
+            listForEach(ast->stms) {
+                _astToString(str,(Ast *)it->value,depth+1);
+            }
+            break;
+
         case AST_COMPOUND_LIT:
             aoStrCatPrintf(str, "<compound_literal>\n");
             _astToString(str,ast->declinit,depth+1);
@@ -2452,6 +2467,7 @@ char *astKindToString(AstKind kind) {
         case AST_IF:            return "AST_IF";
         case AST_TERNARY:       return "AST_TERNARY";
         case AST_COMPOUND_LIT:  return "AST_COMPOUND_LIT";
+        case AST_SEQ:           return "AST_SEQ";
         case AST_FOR:           return "AST_FOR";
         case AST_RETURN:        return "AST_RETURN";
         case AST_WHILE:         return "AST_WHILE";
@@ -2768,6 +2784,14 @@ static void _astLValueToString(AoStr *str, Ast *ast, u64 lexeme_flags) {
             break;
         }
 
+        case AST_SEQ: {
+            /* What it stands for is its last part */
+            if (ast->stms && ast->stms->prev != ast->stms) {
+                _astLValueToString(str, (Ast *)ast->stms->prev->value, lexeme_flags);
+            }
+            break;
+        }
+
         case AST_COMPOUND_LIT: {
             char *t = astTypeToString(ast->type);
             aoStrCatPrintf(str, "(%s){...}", t);
@@ -2900,6 +2924,7 @@ const char *astKindToHumanReadable(Ast *ast) {
         case AST_IF: return "if statement";
         case AST_TERNARY: return "conditional expression";
         case AST_COMPOUND_LIT: return "compound literal";
+        case AST_SEQ: return "expression";
         case AST_FOR: return "for loop";
         case AST_RETURN: return "return statement";
         case AST_TRY: return "try/catch statement";

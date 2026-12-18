@@ -192,10 +192,29 @@ static Ast *parseZeroInit(AstType *t) {
 /* `{ a, b, ... }` for an array or class, including C99 designators:
  * `{ .y = 2, .x = 1 }`, `{ [4] = 1, [0] = 2 }`, and positional values
  * after a designator carrying on from it. Gaps are zero. */
+/* Is `e` a whole value of aggregate type `slot`, rather than the first
+ * scalar of its elided braces? `N n = { p, 77 }` copies p into the
+ * first field; `Line l = { 0 }` starts filling l.a with 0. */
+static int parseInitIsWhole(Ast *e, AstType *slot) {
+    if (!e || !e->type || !slot) return 0;
+    if (slot->kind == AST_TYPE_ARRAY) {
+        /* `char s[][4] = { "abc" }` */
+        return e->kind == AST_STRING && slot->ptr &&
+               slot->ptr->kind == AST_TYPE_CHAR;
+    }
+    AstType *t = e->type;
+    if (t->kind != slot->kind) return 0;
+    if (t == slot || (t->fields && t->fields == slot->fields)) return 1;
+    return t->clsname && slot->clsname && aoStrCmp(t->clsname, slot->clsname);
+}
+
+static Ast *parseInitBody(Cctrl *cc, AstType *type, int braced, Ast *pending);
+
+/* `{ a, b, ... }` for an array or class, including C99 designators:
+ * `{ .y = 2, .x = 1 }`, `{ [4] = 1, [0] = 2 }`, and positional values
+ * after a designator carrying on from it. Gaps are zero. */
 Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
     Lexeme *tok = cctrlTokenGet(cc);
-    List *initlist;
-    Ast *init;
 
     if (type->ptr && type->ptr->kind == AST_TYPE_CHAR && tok->tk_type == TK_STR) {
         return cctrlGetOrSetString(cc,tok->start,tok->len,tok->i64);
@@ -205,49 +224,73 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
         cctrlRaiseException(cc,"Expected intializer list starting with '{' got: '%c'",
                 (char)tok->i64);
     }
+    return parseInitBody(cc, type, 1, NULL);
+}
+
+/* The items of one aggregate. `braced`: they sit in their own `{}`,
+ * which this consumes up to and including the `}`. Otherwise this is
+ * C's brace elision - `int m[2][2] = {1,2,3,4}`, `Line l = {0}` - and
+ * it takes only as many items as `type` holds, starting with `pending`
+ * (already parsed), and leaves the `,` or `}` after them alone. */
+static Ast *parseInitBody(Cctrl *cc, AstType *type, int braced, Ast *pending) {
+    Lexeme *tok;
+    List *initlist;
+    Ast *init;
 
     int is_class = (type->kind == AST_TYPE_CLASS || type->kind == AST_TYPE_UNION)
                    && !type->is_intrinsic;
     int nfields = is_class && type->fields && type->fields->indexes
                   ? (int)type->fields->indexes->size : 0;
+    /* How many items fill it, for elision; -1 when unbounded */
+    s64 capacity = is_class ? (type->kind == AST_TYPE_UNION ? 1 : nfields)
+                            : (type->kind == AST_TYPE_ARRAY ? type->len : -1);
     Vec *slots = vecNew(&vec_long_type);
     s64 cur = 0;
 
     while (1) {
-        tok = cctrlTokenGet(cc);
-        if (tokenPunctIs(tok, '}')) {
-            break;
-        }
+        if (!pending) {
+            tok = cctrlTokenGet(cc);
+            if (tokenPunctIs(tok, '}')) {
+                if (!braced) cctrlTokenRewind(cc);
+                break;
+            }
 
-        if (tokenPunctIs(tok, '.') && is_class) {
-            Lexeme *fname = cctrlTokenGet(cc);
-            if (!fname || fname->tk_type != TK_IDENT) {
-                cctrlRaiseException(cc, "Expected a field name after `.`");
+            if (!braced && (tokenPunctIs(tok, '.') || tokenPunctIs(tok, '['))) {
+                /* A designator names a member of the enclosing braces */
+                cctrlTokenRewind(cc);
+                break;
             }
-            int idx = parseClassFieldIndex(type, fname->start, fname->len);
-            if (idx < 0) {
-                cctrlRaiseException(cc, "`%s` has no field called `%.*s`",
-                        astTypeToString(type), fname->len, fname->start);
+
+            if (tokenPunctIs(tok, '.') && is_class) {
+                Lexeme *fname = cctrlTokenGet(cc);
+                if (!fname || fname->tk_type != TK_IDENT) {
+                    cctrlRaiseException(cc, "Expected a field name after `.`");
+                }
+                int idx = parseClassFieldIndex(type, fname->start, fname->len);
+                if (idx < 0) {
+                    cctrlRaiseException(cc, "`%s` has no field called `%.*s`",
+                            astTypeToString(type), fname->len, fname->start);
+                }
+                if (!tokenPunctIs(cctrlTokenPeek(cc), '=')) {
+                    cctrlRaiseException(cc,
+                            "Nested designators (`.a.b = x`) are not supported; "
+                            "write `.a = { .b = x }`");
+                }
+                cctrlTokenExpect(cc, '=');
+                cur = idx;
+            } else if (tokenPunctIs(tok, '[') && type->kind == AST_TYPE_ARRAY) {
+                int ok = 1;
+                Ast *index = parseExpr(cc, 16);
+                s64 idx = index ? evalIntConstExprOrErr(index, &ok) : -1;
+                if (!ok || idx < 0) {
+                    cctrlRaiseException(cc, "Array designator must be a constant >= 0");
+                }
+                cctrlTokenExpect(cc, ']');
+                cctrlTokenExpect(cc, '=');
+                cur = idx;
+            } else {
+                cctrlTokenRewind(cc);
             }
-            if (!tokenPunctIs(cctrlTokenPeek(cc), '=')) {
-                cctrlRaiseException(cc,
-                        "Nested designators (`.a.b = x`) are not supported; "
-                        "write `.a = { .b = x }`");
-            }
-            cctrlTokenExpect(cc, '=');
-            cur = idx;
-        } else if (tokenPunctIs(tok, '[') && type->kind == AST_TYPE_ARRAY) {
-            int ok = 1;
-            Ast *index = parseExpr(cc, 16);
-            s64 idx = index ? evalIntConstExprOrErr(index, &ok) : -1;
-            if (!ok || idx < 0) {
-                cctrlRaiseException(cc, "Array designator must be a constant >= 0");
-            }
-            cctrlTokenExpect(cc, ']');
-            cctrlTokenExpect(cc, '=');
-            cur = idx;
-        } else {
-            cctrlTokenRewind(cc);
         }
 
         AstType *slot_type;
@@ -262,12 +305,19 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
             slot_type = type->ptr;
         }
 
-        if (tokenPunctIs(cctrlTokenPeek(cc), '{')) {
+        if (!pending && tokenPunctIs(cctrlTokenPeek(cc), '{')) {
             init = parseDeclArrayInitInt(cc, slot_type ? slot_type : type->ptr);
         } else {
-            init = parseExpr(cc,16);
+            init = pending ? pending : parseExpr(cc,16);
+            pending = NULL;
             if (init == NULL) {
                 cctrlRaiseExceptionFromTo(cc,NULL,'{','}',"Array initaliser encountered an unexpected token");
+            } else if (parseIsAggregate(slot_type) &&
+                       !parseInitIsWhole(init, slot_type))
+            {
+                /* A scalar where an aggregate goes: it and the items
+                 * after it fill that aggregate, braces elided */
+                init = parseInitBody(cc, slot_type, 0, init);
             } else if (!is_class && type->ptr) {
                 /* `char buf[8] = { "hi" }` */
                 if (init->kind != AST_STRING &&
@@ -290,6 +340,38 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
         }
         slots->entries[cur] = init;
         cur++;
+        if (type->kind == AST_TYPE_CLASS && is_class && slot_type &&
+            slot_type->bit_width <= 0 && slot_type->size > 0)
+        {
+            /* The members of an anonymous union are flattened into the
+             * class, but positionally they are ONE member: the next item
+             * goes after the union, not into its second member. */
+            while (cur < nfields) {
+                AstType *nx = astClassFieldAt(type, (int)cur);
+                if (!nx || nx->bit_width > 0 ||
+                    nx->offset < slot_type->offset ||
+                    nx->offset >= slot_type->offset + slot_type->size)
+                {
+                    break;
+                }
+                cur++;
+            }
+        }
+
+        if (!braced) {
+            /* Full, or the next item is not ours: leave the separator */
+            if (capacity >= 0 && cur >= capacity) break;
+            tok = cctrlTokenPeek(cc);
+            if (!tokenPunctIs(tok, ',')) break;
+            Lexeme *after = cctrlTokenPeekBy(cc, 1);
+            if (tokenPunctIs(after, '}') || tokenPunctIs(after, '.') ||
+                tokenPunctIs(after, '['))
+            {
+                break;
+            }
+            cctrlTokenGet(cc);
+            continue;
+        }
 
         tok = cctrlTokenGet(cc);
         if (tokenPunctIs(tok, '}')) break;

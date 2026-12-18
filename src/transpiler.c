@@ -1064,6 +1064,19 @@ void transpileAstInternal(Ast *ast, TranspileCtx *ctx, s64 *indent) {
         break;
     }
 
+    case AST_SEQ: {
+        saved_indent = *indent;
+        *indent = 0;
+        aoStrCatFmt(buf, "(");
+        listForEach(ast->stms) {
+            if (it != ast->stms->next) aoStrCatFmt(buf, ", ");
+            transpileAstInternal((Ast *)it->value, ctx, indent);
+        }
+        aoStrCatFmt(buf, ")");
+        *indent = saved_indent;
+        break;
+    }
+
     case AST_TERNARY: {
         saved_indent = *indent;
         *indent = 0;
