@@ -2178,8 +2178,16 @@ IrValue *irLowerUnOp(IrCtx *ctx, Ast *ast) {
     if (astIsUnOpKind(ast, AST_UN_OP_MINUS)) {
         IrValue *v = irExpr(ctx, ast->operand);
         IrValueType vt = v->type;
+        int size = ast->operand->type->size;
+        if (!irIsFloat(vt) && ast->type && ast->type != ast->operand->type &&
+            astIsIntType(ast->type)) {
+            /* C promoted the operand, `-uc` is an int */
+            v = irLowerCast(ctx, v, ast->operand->type, ast->type);
+            vt = irConvertType(ast->type);
+            size = ast->type->size;
+        }
         IrValue *dst = irTmp(vt, irIsFloat(vt) ? (int)irValueByteSize(v)
-                                               : ast->operand->type->size);
+                                               : size);
         IrOp negop = irIsFloat(vt) ? IR_FNEG : IR_INEG;
         irBlockAddInstr(ctx, irInstrNew(negop, dst, v, NULL));
         return dst;
@@ -2276,6 +2284,10 @@ IrValue *irLowerUnOp(IrCtx *ctx, Ast *ast) {
     IrValue *new_val = irTmp(ir_type, size);
     IrInstr *op = irInstrNew(op_kind, new_val, cur, delta);
     irBlockAddInstr(ctx, op);
+    if (val_type->is_bool) {
+        /* C `_Bool`: b++ is 1, b-- flips it */
+        new_val = irLowerCast(ctx, new_val, ast_int_type, val_type);
+    }
     IrOp store_op = indirect ? IR_STORE_DEREF : IR_STORE;
     irBlockAddInstr(ctx, irInstrNew(store_op, target, new_val, NULL));
 

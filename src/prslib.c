@@ -2908,6 +2908,17 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                 type = (cc->flags & CCTRL_C_SOURCE) ? ast_i32_type
                                                     : ast_int_type;
                 break;
+            case AST_UN_OP_MINUS:
+            case AST_UN_OP_PLUS:
+                /* C promotes a narrow operand to int: `-b` on a bool
+                 * is -1, on an unsigned char 200 it is -200 */
+                type = operand->type;
+                if ((cc->flags & CCTRL_C_SOURCE) && type &&
+                    (type->kind == AST_TYPE_CHAR || type->kind == AST_TYPE_INT) &&
+                    type->size < 4) {
+                    type = ast_i32_type;
+                }
+                break;
             default:                type = operand->type; break;
         }
 

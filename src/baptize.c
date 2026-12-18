@@ -45,7 +45,22 @@ typedef struct Bap {
     Map *late_init;  /* global name -> initialiser hcc runs at startup */
     Map *literals;   /* __literalN -> its declaration (file-scope (T){}) */
     const char *infile;
+    int want;        /* context of the next bapExpr: BAP_CTX_* */
+    int init_store;  /* printing a local's initialiser: a store */
 } Bap;
+
+/* Where an expression's value goes, which decides the casts it needs.
+ * NONE: anything may use it, its HolyC type included. VALUE: only its
+ * value counts (a condition, an argument, a return): a cast that keeps
+ * the value can go. STMT: a whole statement. STORE + n: stored into an
+ * n-byte integer, which keeps the low n bytes, so a cast at least that
+ * wide does nothing */
+enum { BAP_CTX_NONE = 0, BAP_CTX_VALUE = 1, BAP_CTX_STMT = 2,
+       BAP_CTX_STORE = 10 };
+#define BAP_STORE(n) (BAP_CTX_STORE + (n))
+static int bapStoreSize(int ctx) {
+    return ctx > BAP_CTX_STORE ? ctx - BAP_CTX_STORE : 0;
+}
 
 static AoStr *bapExpr(Bap *b, Ast *ast);
 
@@ -500,9 +515,17 @@ static int bapNeedsConvert(AstType *to, AstType *from) {
 
 /* `e` converted to `to` as C would convert it */
 static AoStr *bapToBool(Bap *b, AoStr *s);
+static AoStr *bapExprIn(Bap *b, Ast *ast, int ctx);
 
-static AoStr *bapCastTo(Bap *b, AstType *to, Ast *e) {
-    AoStr *s = bapExpr(b, e);
+static AoStr *bapCastToIn(Bap *b, AstType *to, Ast *e, int ctx) {
+    int n = bapStoreSize(ctx);
+    if (n && to && bapIsInt(to) && !to->is_bool && e->type &&
+        bapIsInt(e->type)) {
+        /* the store keeps the bytes the conversion would */
+        return bapExprIn(b, e, ctx);
+    }
+    if (n) ctx = BAP_CTX_VALUE;
+    AoStr *s = bapExprIn(b, e, ctx);
     if (to && to->is_bool && e->type && !e->type->is_bool) {
         if (e->kind == AST_LITERAL && bapIsInt(e->type)) {
             b->lvl = LV_POSTFIX;
@@ -521,6 +544,10 @@ static AoStr *bapCastTo(Bap *b, AstType *to, Ast *e) {
         if (fits) return s;
     }
     return bapCast(b, to, s, b->lvl);
+}
+
+static AoStr *bapCastTo(Bap *b, AstType *to, Ast *e) {
+    return bapCastToIn(b, to, e, BAP_CTX_NONE);
 }
 
 static int bapIsArith(AstBinOp op) {
@@ -542,12 +569,279 @@ static int bapIsAssign(AstBinOp op) {
     return op >= AST_BIN_OP_ASSIGN;
 }
 
+static AoStr *bapExprIn(Bap *b, Ast *ast, int ctx) {
+    b->want = ctx;
+    return bapExpr(b, ast);
+}
+
+static AoStr *bapOperandIn(Bap *b, Ast *ast, int max, int ctx) {
+    AoStr *s = bapExprIn(b, ast, ctx);
+    return bapAt(s, b->lvl, max);
+}
+
+/* ---- value ranges: which casts leave the value alone ---- */
+
+typedef struct { s64 lo, hi; } BapRange;
+
+static int bapTypeRange(AstType *t, BapRange *r) {
+    if (!t) return 0;
+    if (t->is_bool) { r->lo = 0; r->hi = 1; return 1; }
+    if (!bapIsInt(t)) return 0;
+    if (t->size >= 8) {
+        if (!t->issigned) return 0;
+        r->lo = INT64_MIN; r->hi = INT64_MAX;
+        return 1;
+    }
+    int bits = t->size * 8;
+    if (t->issigned) {
+        r->lo = -(1LL << (bits - 1));
+        r->hi = (1LL << (bits - 1)) - 1;
+    } else {
+        r->lo = 0;
+        r->hi = (1LL << bits) - 1;
+    }
+    return 1;
+}
+
+/* Does every value of `r` fit `t`, so `(t)` changes none of them? */
+static int bapRangeIn(BapRange r, AstType *t) {
+    if (t && bapIsInt(t) && !t->is_bool && t->size >= 8 && !t->issigned) {
+        return r.lo >= 0;
+    }
+    BapRange tr;
+    if (!bapTypeRange(t, &tr) || (t && t->is_bool)) return 0;
+    return r.lo >= tr.lo && r.hi <= tr.hi;
+}
+
+/* The range of `e` as printed with no context. Baptize keeps every
+ * integer it prints to its C type's values, so that is the type's
+ * range, except where HolyC's value is not ours to know (calls) or
+ * the expression is a narrower one (constants, truth values) */
+static int bapRangeOf(Ast *e, BapRange *r) {
+    if (!e || !e->type || e->bf_update || e->bitfield) return 0;
+    switch (e->kind) {
+        case AST_LITERAL:
+            if (!bapIsInt(e->type)) return 0;
+            r->lo = r->hi = e->i64;
+            return 1;
+        case AST_FUNCALL: case AST_FUNPTR_CALL: case AST_ASM_FUNCALL:
+        case AST_SEQ: case AST_TERNARY:
+            return 0;
+        case AST_BINOP:
+            if (bapIsCmp(e->binop) || e->binop == AST_BIN_OP_LOG_AND ||
+                e->binop == AST_BIN_OP_LOG_OR) {
+                r->lo = 0; r->hi = 1;
+                return 1;
+            }
+            if (bapIsAssign(e->binop)) return 0;
+            break;
+        case AST_UNOP:
+            if (e->unop == AST_UN_OP_LOG_NOT) {
+                r->lo = 0; r->hi = 1;
+                return 1;
+            }
+            break;
+        default:
+            break;
+    }
+    return bapTypeRange(e->type, r);
+}
+
+/* Smallest k with r inside [-2^k, 2^k) */
+static int bapSignedBits(BapRange r) {
+    int k = 0;
+    while (k < 63 && !(r.lo >= -(1LL << k) && r.hi < (1LL << k))) k++;
+    return k;
+}
+
+/* An operand of a binary operator as printed: converted to `ct` */
+static int bapOperandRange(Ast *x, AstType *ct, BapRange *r) {
+    if (!bapRangeOf(x, r)) return 0;
+    if (!bapNeedsConvert(ct, x->type) || bapRangeIn(*r, ct)) return 1;
+    return bapTypeRange(ct, r);
+}
+
+/* The value HolyC computes for `l op r`, before any wrap, when it is
+ * known: bitwise operators of known operands, and `/ % >>` of exact
+ * operands, which are exact */
+static int bapRawRange(Ast *ast, AstType *ct, BapRange *out) {
+    Ast *l = ast->left, *r = ast->right;
+    BapRange a, c;
+    switch (ast->binop) {
+        case AST_BIN_OP_BIT_AND:
+        case AST_BIN_OP_BIT_OR:
+        case AST_BIN_OP_BIT_XOR:
+            if (!bapOperandRange(l, ct, &a) || !bapOperandRange(r, ct, &c)) {
+                return 0;
+            }
+            if (ast->binop == AST_BIN_OP_BIT_AND && (a.lo >= 0 || c.lo >= 0)) {
+                out->lo = 0;
+                out->hi = a.lo >= 0 && c.lo >= 0 ? (a.hi < c.hi ? a.hi : c.hi)
+                        : a.lo >= 0 ? a.hi : c.hi;
+                return 1;
+            }
+            if (a.lo >= 0 && c.lo >= 0) {
+                s64 m = a.hi > c.hi ? a.hi : c.hi;
+                int k = 0;
+                while (k < 63 && m >= (1LL << k)) k++;
+                out->lo = 0;
+                out->hi = k >= 63 ? INT64_MAX : (1LL << k) - 1;
+                return 1;
+            } else {
+                int k = bapSignedBits(a);
+                int k2 = bapSignedBits(c);
+                if (k2 > k) k = k2;
+                if (k >= 63) return 0;
+                out->lo = -(1LL << k);
+                out->hi = (1LL << k) - 1;
+                return 1;
+            }
+        case AST_BIN_OP_DIV:
+        case AST_BIN_OP_MOD:
+        case AST_BIN_OP_SHR:
+            if (!ast->type || ast->type->size >= 8) return 0;
+            return bapTypeRange(ast->type, out);
+        default:
+            return 0;
+    }
+}
+
+/* C's value of a constant operand converted to `t` */
+static s64 bapWrap(s64 v, AstType *t) {
+    switch (t->size) {
+        case 1: return t->issigned ? (s64)(s8)v  : (s64)(u8)v;
+        case 2: return t->issigned ? (s64)(s16)v : (s64)(u16)v;
+        case 4: return t->issigned ? (s64)(s32)v : (s64)(u32)v;
+        default: return v;
+    }
+}
+
+static int bapConstVal(Ast *e, s64 *out);
+
+static int bapFitsType(s64 v, AstType *t) {
+    BapRange r = { v, v };
+    return bapRangeIn(r, t);
+}
+
+/* `l op r` of constant operands, as HolyC computes it before any wrap,
+ * when no step overflows 64 bits */
+static int bapConstBinop(Ast *ast, AstType *ct, s64 *out) {
+    Ast *l = ast->left, *r = ast->right;
+    s64 x, y;
+    if (!l || !r || !bapIsInt(l->type) || !bapIsInt(r->type) || !ct ||
+        !bapConstVal(l, &x) || !bapConstVal(r, &y)) return 0;
+    int shift = ast->binop == AST_BIN_OP_SHL || ast->binop == AST_BIN_OP_SHR;
+    if (!shift) {
+        if (bapNeedsConvert(ct, l->type)) x = bapWrap(x, ct);
+        if (bapNeedsConvert(ct, r->type)) y = bapWrap(y, ct);
+        if (ct->size >= 8 && !ct->issigned && (x < 0 || y < 0)) return 0;
+    }
+    switch (ast->binop) {
+        case AST_BIN_OP_ADD: return !__builtin_add_overflow(x, y, out);
+        case AST_BIN_OP_SUB: return !__builtin_sub_overflow(x, y, out);
+        case AST_BIN_OP_MUL: return !__builtin_mul_overflow(x, y, out);
+        case AST_BIN_OP_DIV:
+            if (y == 0 || (x == INT64_MIN && y == -1)) return 0;
+            *out = x / y; return 1;
+        case AST_BIN_OP_MOD:
+            if (y == 0 || (x == INT64_MIN && y == -1)) return 0;
+            *out = x % y; return 1;
+        case AST_BIN_OP_BIT_AND: *out = x & y; return 1;
+        case AST_BIN_OP_BIT_OR:  *out = x | y; return 1;
+        case AST_BIN_OP_BIT_XOR: *out = x ^ y; return 1;
+        case AST_BIN_OP_SHL:
+            if (x < 0 || y < 0 || y > 62 || x > (INT64_MAX >> y)) return 0;
+            *out = x << y; return 1;
+        case AST_BIN_OP_SHR:
+            if (x < 0 || y < 0 || y > 63) return 0;
+            *out = x >> y; return 1;
+        default: return 0;
+    }
+}
+
+/* The value HolyC holds for a constant expression as printed: what it
+ * computes, wrapped wherever a wrap is printed */
+static int bapConstVal(Ast *e, s64 *out) {
+    if (!e || !e->type || !bapIsInt(e->type) || e->type->is_bool) return 0;
+    AstType *t = e->type;
+    s64 v;
+    switch (e->kind) {
+        case AST_LITERAL:
+            *out = e->i64;
+            return 1;
+        case AST_BINOP: {
+            AstType *ct = NULL;
+            if (bapIsArith(e->binop) && bapIsInt(e->left->type) &&
+                bapIsInt(e->right->type)) {
+                ct = bapCommon(e->left->type, e->right->type);
+            } else if (e->binop == AST_BIN_OP_SHL || e->binop == AST_BIN_OP_SHR) {
+                ct = t;
+            }
+            if (!ct || !bapConstBinop(e, ct, &v)) return 0;
+            break;
+        }
+        case AST_UNOP: {
+            s64 x;
+            if ((e->unop != AST_UN_OP_MINUS && e->unop != AST_UN_OP_BIT_NOT) ||
+                !bapConstVal(e->operand, &x)) return 0;
+            if (bapNeedsConvert(t, e->operand->type)) x = bapWrap(x, t);
+            if (e->unop == AST_UN_OP_MINUS) {
+                if (x == INT64_MIN) return 0;
+                v = -x;
+            } else {
+                v = ~x;
+            }
+            break;
+        }
+        case AST_CAST:
+            if (!e->operand || !bapIsInt(e->operand->type) ||
+                !bapConstVal(e->operand, &v)) return 0;
+            break;
+        default:
+            return 0;
+    }
+    if (t->size >= 8) {
+        if (!t->issigned && v < 0) return 0;
+        *out = v;
+        return 1;
+    }
+    *out = bapFitsType(v, t) ? v : bapWrap(v, t);
+    return 1;
+}
+
+/* Is a constant `v` printed bare as good as `(t)v` wherever it goes? */
+static int bapConstFits(s64 v, AstType *t) {
+    BapRange r = { v, v };
+    if (!t || !bapIsInt(t) || t->is_bool) return 0;
+    if (t->size >= 8) return t->issigned || v >= 0;
+    return bapRangeIn(r, t);
+}
+
 /* A result HolyC computed in 64 bits, wrapped back into its C type */
 static AoStr *bapNarrow(Bap *b, AstType *t, AoStr *s) {
     if ((bapIsInt(t) && t->size < 8) || (bapIsFloat(t) && t->size == 4)) {
         return bapCast(b, t, s, b->lvl);
     }
     return s;
+}
+
+/* The wrap of `l op r`, left out where it cannot change anything: the
+ * value is stored into no more bytes than it keeps, the operation is
+ * on constants and fits, or only the value counts and it fits */
+static AoStr *bapNarrowBinop(Bap *b, Ast *ast, AstType *ct, AoStr *s, int ctx) {
+    AstType *t = ast->type;
+    if (bapIsInt(t) && !t->is_bool && t->size < 8) {
+        int n = bapStoreSize(ctx);
+        if (n && t->size >= n) return s;
+        s64 v;
+        if (ct && bapConstBinop(ast, ct, &v) && bapConstFits(v, t)) return s;
+        BapRange r;
+        if (ctx == BAP_CTX_VALUE && ct && bapRawRange(ast, ct, &r) &&
+            bapRangeIn(r, t)) {
+            return s;
+        }
+    }
+    return bapNarrow(b, t, s);
 }
 
 static AoStr *bapLiteral(Bap *b, Ast *ast) {
@@ -601,17 +895,39 @@ static AoStr *bapArgs(Bap *b, Vec *args, Vec *params) {
         }
         AoStr *s;
         if (pt) {
-            s = bapCastTo(b, pt, a);
+            s = bapCastToIn(b, pt, a, BAP_CTX_VALUE);
         } else if (bapIsFloat(a->type) && a->type->size == 4) {
             /* C passes a float through `...` as a double */
             s = bapCast(b, &(AstType){ .kind = AST_TYPE_FLOAT, .size = 8 },
                         bapExpr(b, a), b->lvl);
         } else {
-            s = bapExpr(b, a);
+            s = bapExprIn(b, a, BAP_CTX_VALUE);
         }
         aoStrCatAoStr(out, bapAt(s, b->lvl, LV_BINARY));
     }
     return out;
+}
+
+/* Can `ast` be printed twice without changing what the program does? */
+static int bapPure(Ast *ast) {
+    if (!ast) return 0;
+    switch (ast->kind) {
+        case AST_LVAR: case AST_GVAR: case AST_LITERAL:
+            return 1;
+        case AST_CLASS_REF:
+            return bapPure(ast->cls);
+        case AST_CAST:
+            return bapPure(ast->operand);
+        case AST_UNOP:
+            return (ast->unop == AST_UN_OP_DEREF ||
+                    ast->unop == AST_UN_OP_ADDR_OF ||
+                    ast->unop == AST_UN_OP_MINUS) && bapPure(ast->operand);
+        case AST_BINOP:
+            return !bapIsAssign(ast->binop) && bapPure(ast->left) &&
+                   bapPure(ast->right);
+        default:
+            return 0;
+    }
 }
 
 /* A lowered bitfield write, printed as it was written */
@@ -638,7 +954,7 @@ static AoStr *bapBitfieldUpdate(Bap *b, AstBitfieldUpdate *u) {
     return out;
 }
 
-static AoStr *bapBinop(Bap *b, Ast *ast) {
+static AoStr *bapBinop(Bap *b, Ast *ast, int ctx) {
     AstBinOp op = ast->binop;
     const char *ops = astBinOpKindToString(op);
     Ast *l = ast->left, *r = ast->right;
@@ -646,9 +962,9 @@ static AoStr *bapBinop(Bap *b, Ast *ast) {
 
     if (bapIsAssign(op) && op != AST_BIN_OP_ASSIGN && lt && lt->is_bool) {
         /* C: `b op= r` is `b = (_Bool)(b op r)` */
-        if (l->kind != AST_LVAR && l->kind != AST_GVAR) {
-            bapFail(b, b->line, "compound assignment to a bool that is "
-                    "not a plain variable");
+        if (!bapPure(l)) {
+            bapFail(b, b->line, "compound assignment to a bool whose "
+                    "place has side effects");
         }
         AoStr *ls = bapOperand(b, l, LV_UNARY);
         AoStr *rs = bapOperand(b, r, LV_UNARY);
@@ -666,7 +982,9 @@ static AoStr *bapBinop(Bap *b, Ast *ast) {
         AoStr *ls = bapOperand(b, l, LV_UNARY);
         AoStr *rs;
         if (op == AST_BIN_OP_ASSIGN) {
-            rs = bapCastTo(b, lt, r);
+            int rctx = ctx == BAP_CTX_STMT && bapIsInt(lt) && !lt->is_bool
+                     ? BAP_STORE(lt->size) : BAP_CTX_VALUE;
+            rs = bapCastToIn(b, lt, r, rctx);
         } else if (op == AST_BIN_OP_SHL_ASSIGN || op == AST_BIN_OP_SHR_ASSIGN) {
             rs = bapExpr(b, r);
         } else if (bapIsInt(lt) && bapIsInt(rt)) {
@@ -680,17 +998,31 @@ static AoStr *bapBinop(Bap *b, Ast *ast) {
     }
 
     if (op == AST_BIN_OP_LOG_AND || op == AST_BIN_OP_LOG_OR) {
-        AoStr *ls = bapOperand(b, l, LV_UNARY);
-        AoStr *rs = bapOperand(b, r, LV_UNARY);
+        AoStr *ls = bapOperandIn(b, l, LV_UNARY, BAP_CTX_VALUE);
+        AoStr *rs = bapOperandIn(b, r, LV_UNARY, BAP_CTX_VALUE);
         b->lvl = LV_BINARY;
         return aoStrPrintf("%s %s %s", ls->data, ops, rs->data);
     }
 
     AoStr *ls, *rs;
+    AstType *ct = NULL;
+    /* The low n bytes of + - * & | ^ and of a left shift need only the
+     * low n bytes of what they work on: a store passes through */
+    int n = bapStoreSize(ctx);
+    int through = n && bapIsInt(ast->type) && ast->type->size >= n &&
+        (op == AST_BIN_OP_ADD || op == AST_BIN_OP_SUB || op == AST_BIN_OP_MUL ||
+         op == AST_BIN_OP_BIT_AND || op == AST_BIN_OP_BIT_OR ||
+         op == AST_BIN_OP_BIT_XOR || op == AST_BIN_OP_SHL);
     if ((bapIsArith(op) || bapIsCmp(op)) && bapIsInt(lt) && bapIsInt(rt)) {
-        AstType *ct = bapCommon(lt, rt);
-        ls = bapCastTo(b, ct, l); ls = bapAt(ls, b->lvl, LV_UNARY);
-        rs = bapCastTo(b, ct, r); rs = bapAt(rs, b->lvl, LV_UNARY);
+        ct = bapCommon(lt, rt);
+        int octx = through ? ctx
+                 : (op == AST_BIN_OP_EQ || op == AST_BIN_OP_NE) ? BAP_CTX_VALUE
+                 : BAP_CTX_NONE;
+        ls = bapCastToIn(b, ct, l, octx); ls = bapAt(ls, b->lvl, LV_UNARY);
+        rs = bapCastToIn(b, ct, r, octx); rs = bapAt(rs, b->lvl, LV_UNARY);
+    } else if (through && op == AST_BIN_OP_SHL) {
+        ls = bapOperandIn(b, l, LV_UNARY, ctx);
+        rs = bapOperandIn(b, r, LV_UNARY, BAP_CTX_VALUE);
     } else {
         ls = bapOperand(b, l, LV_UNARY);
         rs = bapOperand(b, r, LV_UNARY);
@@ -699,7 +1031,8 @@ static AoStr *bapBinop(Bap *b, Ast *ast) {
     b->lvl = LV_BINARY;
     if (bapIsCmp(op)) return s;
     if (ast->type && ast->type->kind == AST_TYPE_POINTER) return s;
-    return bapNarrow(b, ast->type, s);
+    if (!ct && (op == AST_BIN_OP_SHL || op == AST_BIN_OP_SHR)) ct = ast->type;
+    return bapNarrowBinop(b, ast, ct, s, ctx);
 }
 
 /* `op x`, kept from fusing with a sign or & that x starts with */
@@ -712,8 +1045,27 @@ static AoStr *bapPrefix(Bap *b, const char *op, AoStr *x) {
     return aoStrPrintf("%s%s", op, x->data);
 }
 
-static AoStr *bapUnop(Bap *b, Ast *ast) {
+static AoStr *bapUnop(Bap *b, Ast *ast, int ctx) {
     Ast *o = ast->operand;
+    int incdec = ast->unop == AST_UN_OP_PRE_INC || ast->unop == AST_UN_OP_PRE_DEC ||
+                 ast->unop == AST_UN_OP_POST_INC || ast->unop == AST_UN_OP_POST_DEC;
+    if (incdec && o->type && o->type->is_bool) {
+        /* C `_Bool`: ++ makes it 1, -- flips it */
+        if (!bapPure(o)) {
+            bapFail(b, b->line, "++/-- on a bool whose place has side effects");
+        }
+        AoStr *x = bapOperand(b, o, LV_UNARY);
+        int inc = ast->unop == AST_UN_OP_PRE_INC || ast->unop == AST_UN_OP_POST_INC;
+        AoStr *set = inc ? aoStrPrintf("%s = 1", x->data)
+                         : aoStrPrintf("%s = !%s", x->data, x->data);
+        if (ast->unop == AST_UN_OP_PRE_INC || ast->unop == AST_UN_OP_PRE_DEC) {
+            b->lvl = LV_POSTFIX;
+            return aoStrPrintf("(%s)", set->data);
+        }
+        b->lvl = LV_POSTFIX;
+        return aoStrPrintf("({Bool _bap_old = %s; %s; _bap_old;})",
+                           x->data, set->data);
+    }
     switch (ast->unop) {
         case AST_UN_OP_POST_INC:
         case AST_UN_OP_POST_DEC: {
@@ -735,10 +1087,18 @@ static AoStr *bapUnop(Bap *b, Ast *ast) {
             AoStr *x = bapCastTo(b, ast->type, o);
             x = bapAt(x, b->lvl, LV_UNARY);
             AoStr *s = bapPrefix(b, ast->unop == AST_UN_OP_MINUS ? "-" : "~", x);
+            int n = bapStoreSize(ctx);
+            if (n && bapIsInt(ast->type) && ast->type->size >= n) return s;
+            s64 cv, raw;
+            if (bapConstVal(o, &cv)) {
+                if (bapNeedsConvert(ast->type, o->type)) cv = bapWrap(cv, ast->type);
+                raw = ast->unop == AST_UN_OP_MINUS ? -cv : ~cv;
+                if (cv != INT64_MIN && bapConstFits(raw, ast->type)) return s;
+            }
             return bapNarrow(b, ast->type, s);
         }
         case AST_UN_OP_LOG_NOT:
-            return bapPrefix(b, "!", bapOperand(b, o, LV_UNARY));
+            return bapPrefix(b, "!", bapOperandIn(b, o, LV_UNARY, BAP_CTX_VALUE));
         case AST_UN_OP_ADDR_OF:
             if (bapIsFunctionValue(o)) return bapExpr(b, o);
             return bapPrefix(b, "&", bapOperand(b, o, LV_UNARY));
@@ -749,7 +1109,7 @@ static AoStr *bapUnop(Bap *b, Ast *ast) {
                                   o->left->type->kind == AST_TYPE_ARRAY) &&
                 bapIsInt(o->right->type)) {
                 AoStr *base = bapOperand(b, o->left, LV_POSTFIX);
-                AoStr *idx = bapOperand(b, o->right, LV_BINARY);
+                AoStr *idx = bapOperandIn(b, o->right, LV_BINARY, BAP_CTX_VALUE);
                 b->lvl = LV_POSTFIX;
                 return aoStrPrintf("%s[%s]", base->data, idx->data);
             }
@@ -814,11 +1174,17 @@ static AoStr *bapInit(Bap *b, Ast *init, AstType *t) {
         b->lvl = LV_POSTFIX;
         return out;
     }
-    if (t && (bapIsInt(t) || bapIsFloat(t))) return bapCastTo(b, t, init);
+    if (t && (bapIsInt(t) || bapIsFloat(t))) {
+        int ctx = b->init_store && bapIsInt(t) && !t->is_bool
+                ? BAP_STORE(t->size) : BAP_CTX_VALUE;
+        return bapCastToIn(b, t, init, ctx);
+    }
     return bapExpr(b, init);
 }
 
 static AoStr *bapExpr(Bap *b, Ast *ast) {
+    int ctx = b->want;
+    b->want = BAP_CTX_NONE;
     b->lvl = LV_POSTFIX;
     if (!ast) return aoStrNew();
     if (ast->bf_update) return bapBitfieldUpdate(b, ast->bf_update);
@@ -892,9 +1258,9 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             return s;
         }
         case AST_BINOP:
-            return bapBinop(b, ast);
+            return bapBinop(b, ast, ctx);
         case AST_UNOP:
-            return bapUnop(b, ast);
+            return bapUnop(b, ast, ctx);
         case AST_CAST:
             if (ast->type && ast->type->kind == AST_TYPE_VOID) {
                 return bapExpr(b, ast->operand);
@@ -902,6 +1268,23 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             if (ast->type && ast->type->is_bool && ast->operand->type &&
                 !ast->operand->type->is_bool) {
                 return bapToBool(b, bapExpr(b, ast->operand));
+            }
+            {
+                Ast *op = ast->operand;
+                AstType *t = ast->type;
+                if (bapIsInt(t) && !t->is_bool && op->type && bapIsInt(op->type)) {
+                    int n = bapStoreSize(ctx);
+                    BapRange r;
+                    if (n && t->size >= n) return bapExprIn(b, op, ctx);
+                    s64 cv;
+                    if (bapConstVal(op, &cv) && bapConstFits(cv, t)) {
+                        return bapExpr(b, op);
+                    }
+                    if (ctx == BAP_CTX_VALUE && bapRangeOf(op, &r) &&
+                        bapRangeIn(r, t)) {
+                        return bapExprIn(b, op, BAP_CTX_VALUE);
+                    }
+                }
             }
             {
                 AoStr *x = bapExpr(b, ast->operand);
@@ -919,7 +1302,7 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
         case AST_TERNARY: {
             AstType *t = ast->type;
             int arith = bapIsInt(t) || bapIsFloat(t);
-            AoStr *c = bapOperand(b, ast->cond, LV_UNARY);
+            AoStr *c = bapOperandIn(b, ast->cond, LV_UNARY, BAP_CTX_VALUE);
             AoStr *th = arith ? bapCastTo(b, t, ast->then) : bapExpr(b, ast->then);
             th = bapAt(th, b->lvl, LV_UNARY);
             AoStr *el = arith ? bapCastTo(b, t, ast->els) : bapExpr(b, ast->els);
@@ -1001,7 +1384,10 @@ static AoStr *bapDeclStmt(Bap *b, Ast *ast) {
         init = mapGet(b->late_init, v->gname->data);
     }
     if (init) {
-        return aoStrPrintf("%s = %s", d->data, bapInit(b, init, v->type)->data);
+        b->init_store = v->kind == AST_LVAR;
+        AoStr *is = bapInit(b, init, v->type);
+        b->init_store = 0;
+        return aoStrPrintf("%s = %s", d->data, is->data);
     }
     return d;
 }
@@ -1063,7 +1449,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             return;
         case AST_IF:
             bapIndent(out, indent);
-            aoStrCatPrintf(out, "if (%s)\n", bapExpr(b, ast->cond)->data);
+            aoStrCatPrintf(out, "if (%s)\n", bapExprIn(b, ast->cond, BAP_CTX_VALUE)->data);
             bapBody(b, out, ast->then, indent + 2);
             if (ast->els) {
                 bapIndent(out, indent);
@@ -1074,7 +1460,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
         case AST_WHILE:
             bapIndent(out, indent);
             aoStrCatPrintf(out, "while (%s)\n",
-                           bapExpr(b, ast->whilecond)->data);
+                           bapExprIn(b, ast->whilecond, BAP_CTX_VALUE)->data);
             bapBody(b, out, ast->whilebody, indent + 2);
             return;
         case AST_DO_WHILE:
@@ -1083,7 +1469,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             bapBody(b, out, ast->whilebody, indent + 2);
             bapIndent(out, indent);
             aoStrCatPrintf(out, "while (%s);\n",
-                           bapExpr(b, ast->whilecond)->data);
+                           bapExprIn(b, ast->whilecond, BAP_CTX_VALUE)->data);
             return;
         case AST_FOR: {
             AoStr *init = aoStrNew();
@@ -1104,12 +1490,12 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             if (ast->forinit) {
                 init = ast->forinit->kind == AST_DECL
                      ? bapDeclStmt(b, ast->forinit)
-                     : bapExpr(b, ast->forinit);
+                     : bapExprIn(b, ast->forinit, BAP_CTX_STMT);
             }
             bapIndent(out, indent);
             aoStrCatPrintf(out, "for (%s; %s; %s)\n", init->data,
-                    ast->forcond ? bapExpr(b, ast->forcond)->data : "",
-                    ast->forstep ? bapExpr(b, ast->forstep)->data : "");
+                    ast->forcond ? bapExprIn(b, ast->forcond, BAP_CTX_VALUE)->data : "",
+                    ast->forstep ? bapExprIn(b, ast->forstep, BAP_CTX_STMT)->data : "");
             bapBody(b, out, ast->forbody, indent + 2);
             return;
         }
@@ -1117,7 +1503,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             bapIndent(out, indent);
             if (ast->retval) {
                 aoStrCatPrintf(out, "return %s;\n",
-                               bapCastTo(b, ast->type, ast->retval)->data);
+                               bapCastToIn(b, ast->type, ast->retval, BAP_CTX_VALUE)->data);
             } else {
                 aoStrCatPrintf(out, "return;\n");
             }
@@ -1148,7 +1534,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
         case AST_SWITCH: {
             bapIndent(out, indent);
             aoStrCatPrintf(out, "switch (%s)\n",
-                           bapExpr(b, ast->switch_cond)->data);
+                           bapExprIn(b, ast->switch_cond, BAP_CTX_VALUE)->data);
             bapIndent(out, indent);
             aoStrCatPrintf(out, "{\n");
             /* default sits where the source put it */
@@ -1217,7 +1603,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
                     return;
                 }
             }
-            AoStr *e = bapExpr(b, ast);
+            AoStr *e = bapExprIn(b, ast, BAP_CTX_STMT);
             if (e->len) {
                 bapIndent(out, indent);
                 /* HolyC prints a statement that starts with a string and
