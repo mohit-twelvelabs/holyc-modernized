@@ -401,10 +401,7 @@ Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
     char name[32];
     Ast *init;
 
-    if (!cc->tmp_locals || !cc->tmp_func) {
-        cctrlRaiseException(cc,
-                "Compound literals can only be used inside a function");
-    }
+    int at_file_scope = !cc->tmp_locals || !cc->tmp_func;
     int len = snprintf(name, sizeof(name), "__literal%d", literal_id++);
 
     int is_aggregate = type->kind == AST_TYPE_ARRAY ||
@@ -423,6 +420,25 @@ Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
         init = parseExpr(cc, 16);
         if (tokenPunctIs(cctrlTokenPeek(cc), ',')) cctrlTokenGet(cc);
         cctrlTokenExpect(cc, '}');
+    }
+
+    if (at_file_scope) {
+        /* `T *p = &(T){...};` at file scope: the literal is an unnamed
+         * static object, emitted as data like any initialised global */
+        Ast *gvar = astGVar(type, name, len, 1);
+        if (!is_aggregate) {
+            Ast *folded = parseGlobalConstInit(init, type);
+            if (!folded) {
+                cctrlRaiseException(cc,
+                        "A compound literal at file scope needs a "
+                        "constant initialiser");
+            }
+            init = folded;
+        }
+        Ast *decl = astDecl(gvar, init);
+        mapAdd(cc->global_env, gvar->gname->data, gvar);
+        listAppend(cc->ast_list, decl);
+        return gvar;
     }
 
     Ast *var = astLVar(type, name, len);
@@ -1181,6 +1197,15 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
     Lexeme *tok = cctrlTokenGet(cc);
     Lexeme *peek = cctrlTokenPeek(cc);
     int is_lparen = tokenPunctIs(tok,'(');
+
+    if (is_lparen && len == 16 && !memcmp(name, "__builtin_expect", 16)) {
+        /* GCC's branch hint: the value is the first argument */
+        Ast *value = parseExpr(cc, 16);
+        cctrlTokenExpect(cc, ',');
+        parseExpr(cc, 16);
+        cctrlTokenExpect(cc, ')');
+        return value;
+    }
 
     if ((ast = cctrlGetVar(cc, name, len)) == NULL) {
         cctrlRewindUntilStrMatch(cc, name, len, NULL);
@@ -2247,6 +2272,34 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                         tok->len,tok->start);
             }
         }
+    }
+
+    if (tokenPunctIs(tok,'(') && tokenPunctIs(cctrlTokenPeek(cc),'{') &&
+        cc->tmp_locals)
+    {
+        /* GNU statement expression `({ int t = f(); t * 2; })`: the
+         * value is the last statement's, if that is an expression */
+        cctrlTokenGet(cc);
+        Ast *block = parseCompoundStatement(cc);
+        cctrlTokenExpect(cc,')');
+        AstType *type = ast_void_type;
+        Ast *last = listEmpty(block->stms) ? NULL
+                                           : (Ast *)block->stms->prev->value;
+        if (last && last->type) {
+            switch (last->kind) {
+                case AST_DECL: case AST_IF: case AST_FOR: case AST_WHILE:
+                case AST_DO_WHILE: case AST_SWITCH: case AST_RETURN:
+                case AST_COMPOUND_STMT: case AST_JUMP: case AST_GOTO:
+                case AST_LABEL: case AST_BREAK: case AST_CONTINUE:
+                case AST_CASE: case AST_DEFAULT: case AST_ASM_STMT:
+                case AST_TRY: case AST_THROW: case AST_COMMENT:
+                    break;
+                default:
+                    type = last->type;
+                    break;
+            }
+        }
+        return astSeq(block->stms, type);
     }
 
     if (tokenPunctIs(tok,'(')) {

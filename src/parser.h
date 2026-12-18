@@ -23,4 +23,6 @@ AstType *parseUnionDef(Cctrl *cc);
 void parseTypedef(Cctrl *cc);
 void parseStaticAssert(Cctrl *cc);
 Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type);
+Ast *parseGlobalConstInit(Ast *init, AstType *dst);
+Ast *parseCompoundStatement(Cctrl *cc);
 #endif // !PARSER_H

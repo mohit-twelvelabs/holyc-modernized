@@ -2303,15 +2303,20 @@ IrValue *irExpr(IrCtx *ctx, Ast *ast) {
             return irExpr(ctx, ast->declvar);
 
         case AST_SEQ: {
-            /* Parts may declare hidden locals: those are statements */
+            /* Every part but a value-giving last one is a statement:
+             * hidden locals from bitfield writes, or anything at all in
+             * a GNU `({ ... })` */
             IrValue *last = NULL;
             listForEach(ast->stms) {
                 Ast *part = (Ast *)it->value;
-                if (part->kind == AST_DECL) {
+                int is_value = it->next == ast->stms &&
+                               part->kind != AST_DECL &&
+                               ast->type && ast->type->kind != AST_TYPE_VOID;
+                if (is_value) {
+                    last = irExpr(ctx, part);
+                } else {
                     irLowerAst(ctx, part);
                     last = NULL;
-                } else {
-                    last = irExpr(ctx, part);
                 }
             }
             return last;

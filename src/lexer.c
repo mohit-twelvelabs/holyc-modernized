@@ -2490,7 +2490,13 @@ static int ppEvalIf(Map *macro_defs, Lexer *l) {
     Vec *macro_tokens = lexemeVecNew();
     for (u64 i = 0; i < expanded->size; ++i) {
         Lexeme *t = expanded->entries[i];
-        if (t->tk_type == TK_IDENT) {
+        if (t->tk_type == TK_IDENT && t->len == 8 &&
+            !memcmp(t->start, "__LINE__", 8)) {
+            Lexeme *lit = lexemeCopy(t);
+            lit->tk_type = TK_I64;
+            lit->i64 = t->line;
+            vecPush(macro_tokens, lit);
+        } else if (t->tk_type == TK_IDENT) {
             Lexeme *macro = mapGetLen(macro_defs, t->start, t->len);
             if (macro && (macro->tk_type == TK_I64 || macro->tk_type == TK_F64 ||
                           macro->tk_type == TK_CHAR_CONST)) {
@@ -2705,9 +2711,26 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                     continue;
 
                 case KW_PP_PRAGMA:
-                case KW_PP_LINE:
                     vecRelease(ppReadLine(l));
                     continue;
+
+                case KW_PP_LINE: {
+                    /* `#line N ["file"]`: the next line is line N. N may
+                     * be a macro; the file name is ignored */
+                    Vec *toks = ppReadLine(l);
+                    Lexeme *n = toks->size ? toks->entries[0] : NULL;
+                    if (n && n->tk_type == TK_IDENT) {
+                        Lexeme *m = mapGetLen(macro_defs, n->start, n->len);
+                        n = m;
+                    }
+                    if (!n || n->tk_type != TK_I64) {
+                        vecRelease(toks);
+                        lexRaise(l, "#line expects a line number");
+                    }
+                    l->lineno = (int)n->i64;
+                    vecRelease(toks);
+                    continue;
+                }
 
                 case KW_PP_WARNING:
                     ppMessage(l, 0);

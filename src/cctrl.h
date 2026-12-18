@@ -257,6 +257,10 @@ typedef struct Cctrl {
      * variadic prototype (AST_FLAG_C_VARIADIC_PROTO), rewritten to the
      * HolyC argc/argv form if the body is in this file */
     Map *c_vararg_calls;
+    /* Block-scoped struct/union tags: how deep in `{` blocks the parser
+     * is, and the outer definitions an inner `struct T {...}` hid */
+    int tag_depth;
+    List *tag_shadows;
 } Cctrl;
 
 /* Instantiate a new compiler control struct */

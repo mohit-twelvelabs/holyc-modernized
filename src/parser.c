@@ -9,6 +9,15 @@
 #include "asm.h"
 
 static void parseCVariadicCallsToHolyC(Cctrl *cc, Ast *proto, Vec *params);
+
+/* An outer struct/union tag hidden by a block's own definition */
+typedef struct TagShadow {
+    Map *env;
+    char *tag;
+    AstType *outer;
+    int depth;
+} TagShadow;
+
 #include "ast.h"
 #include "cctrl.h"
 #include "lexer.h"
@@ -936,6 +945,20 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
 
     if (tag) {
         prev = mapGetLen(env, tag->data, tag->len);
+    }
+
+    if (prev && prev->fields && cc->tag_depth > 0 &&
+        tokenPunctIs(cctrlTokenPeek(cc), '{'))
+    {
+        /* `{ struct T {...}; }` inside a block declares a new T that
+         * hides the outer one until the block closes */
+        TagShadow *ts = malloc(sizeof(TagShadow));
+        ts->env = env;
+        ts->tag = strdup(tag->data);
+        ts->outer = prev;
+        ts->depth = cc->tag_depth;
+        listAppend(cc->tag_shadows, ts);
+        prev = NULL;
     }
 
     /* Pre-register the tag with an incomplete placeholder so a self-reference
@@ -2180,6 +2203,17 @@ Ast *parseDeclOrStatement(Cctrl *cc) {
     return parseStatement(cc);
 }
 
+/* Put back the struct/union tags that blocks deeper than `depth` hid */
+static void parseRestoreTags(Cctrl *cc, int depth) {
+    while (!listEmpty(cc->tag_shadows)) {
+        TagShadow *ts = (TagShadow *)cc->tag_shadows->prev->value;
+        if (ts->depth <= depth) break;
+        mapAdd(ts->env, ts->tag, ts->outer);
+        listPop(cc->tag_shadows);
+        free(ts);
+    }
+}
+
 void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
     Ast *stmt = NULL;
     Ast *var = NULL;
@@ -2188,6 +2222,7 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
     Map *block_scope = cctrlCreateAstMap(cc);
     cc->localenv = block_scope;
     tok = NULL;
+    int tag_depth = cc->tag_depth++;
 
     /* Per-statement recovery point hoisted to the function frame
      * so the jmp_buf has a stable address across iterations. A
@@ -2326,6 +2361,8 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
     }
     cc->current_recovery = outer_recovery;
     cc->localenv = cc->localenv->parent;
+    parseRestoreTags(cc, tag_depth);
+    cc->tag_depth = tag_depth;
     cctrlTokenExpect(cc,'}');
     cctrlTokenPeek(cc);
 }
@@ -3045,7 +3082,7 @@ static int parseIntInitIsConst(Ast *ast) {
  * expressions are left alone: evalFloatExprOrErr would turn `3 / 2` into
  * 1.5, and a float does not convert to every integer type by a plain
  * truncation. */
-static Ast *parseGlobalConstInit(Ast *init, AstType *dst) {
+Ast *parseGlobalConstInit(Ast *init, AstType *dst) {
     if (astIsIntType(init->type)) {
         if (!parseIntInitIsConst(init)) return NULL;
         if (astIsFloatType(dst) && astIsU64(init->type)) return NULL;

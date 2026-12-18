@@ -335,6 +335,7 @@ Cctrl *cctrlNew(enum CliTarget target) {
     cc->initaliser_locals = listNew();
     cc->extern_globals = setNew(32, &set_cstring_type);
     cc->c_vararg_calls = mapNew(32, &map_cstring_opaque_type);
+    cc->tag_shadows = listNew();
     /* These are temoraries that the parser will allocate and 
      * NULL out between parses of classes and functions */
     cc->localenv = NULL;
