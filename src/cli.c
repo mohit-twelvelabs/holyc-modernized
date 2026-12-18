@@ -123,6 +123,7 @@ static CliParser parsers[] = {
     {str_lit("--install-dir"), 1, CLI_INSTALL_DIR, "--install-dir <path>", "Override the install prefix (header dir = <path>/include, lib dir = <path>/lib). Defaults to /usr/local.", &cliParseString},
     {str_lit("-D"),         0, CLI_DEFINES_LIST, "-D<VAR>", "Set a compiler #define (does not accept a value)", &cliParseDefine},
     {str_lit("-I"),         0, CLI_INCLUDE_DIR, "-I<dir>", "Add a directory to the #include search path (`-Idir` or `-I dir`)", &cliParseDefine},
+    {str_lit("-idirafter"), 1, CLI_INCLUDE_DIR_AFTER, "-idirafter <dir>", "Search <dir> for #include after hcc's own C headers: for a system include dir, whose libc must not shadow hcc's", &cliParseString},
     {str_lit("--dump-ir"),  0, CLI_DUMP_IR, "--dump-ir", "Dump ir to stdout" , &cliParseNop},
     {str_lit("--mem-stats"),  0, CLI_MEM_STATS, "--mem-stats", "Stats about memory usage when compiling" , &cliParseNop},
     {str_lit("--version"),  0, CLI_VERSION, "--version", "Print the version of the compiler", &cliParseNop},
@@ -517,6 +518,12 @@ int cliParseArgs(CliArgs *args, int argc, char **argv) {
                 listAppend(args->include_dirs, dir);
                 break;
             }
+            case CLI_INCLUDE_DIR_AFTER:
+                if (args->include_dirs_after == NULL) {
+                    args->include_dirs_after = listNew();
+                }
+                listAppend(args->include_dirs_after, mprintf("%s", value.str));
+                break;
             case CLI_TARGET: {
                 u64 target_map_len = sizeof(target_map) / sizeof(target_map[0]);
 
@@ -579,6 +586,7 @@ void cliArgsInit(CliArgs *args) {
     args->clibs = "";
     args->defines_list = NULL;
     args->include_dirs = NULL;
+    args->include_dirs_after = NULL;
     args->object_files = NULL;
     args->shared_object_files = NULL;
     args->argv = listNew();

@@ -1483,6 +1483,8 @@ Ast *cctrlGetVar(Cctrl *cc, char *varname, int len) {
 AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
     AstType *type;
     assert(name != NULL);
+    /* The `#if` evaluator's Cctrl has no symbol tables: nothing is a type */
+    if (cc->symbol_table == NULL) return NULL;
     if ((type = mapGetLen(cc->symbol_table, name, len)) != NULL) {
         return type;
     }
@@ -1492,7 +1494,7 @@ AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
     if ((cc->flags & CCTRL_C_SOURCE) &&
         !(cc->typedefs && mapGetLen(cc->typedefs,name,len)) &&
         ((cc->localenv && mapGetLen(cc->localenv,name,len)) ||
-         mapGetLen(cc->global_env,name,len)))
+         (cc->global_env && mapGetLen(cc->global_env,name,len))))
     {
         return NULL;
     }

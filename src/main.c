@@ -529,6 +529,11 @@ int main(int argc, char **argv) {
         cctrlSetCommandLineDefines(cc,args.defines_list);
     }
 
+    if (args.include_dirs_after) {
+        listForEach(args.include_dirs_after) {
+            lexAddIncludeDirAfter((char *)it->value);
+        }
+    }
     if (args.include_dirs) {
         listForEach(args.include_dirs) {
             lexAddIncludeDir((char *)it->value);

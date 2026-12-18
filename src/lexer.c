@@ -313,8 +313,16 @@ __noreturn static void lexRaise(Lexer *l, const char *fmt, ...) {
     fprintf(stderr, "\033[0;31mERROR: \033[0m");
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
     va_end(ap);
+    /* No Cctrl to render a diagnostic: still say where */
+    if (l && l->cur_file && l->cur_file->filename) {
+        fprintf(stderr, " at %s:%ld", l->cur_file->filename->data,
+                (long)l->lineno);
+    }
+    if (l && l->start && l->ptr && l->ptr > l->start && l->ptr - l->start < 80) {
+        fprintf(stderr, " near `%.*s`", (int)(l->ptr - l->start), l->start);
+    }
+    fprintf(stderr, "\n");
     exit(EXIT_FAILURE);
 }
 
@@ -1650,14 +1658,81 @@ void lexAddIncludeDir(char *dir) {
     lex_include_dirs[lex_include_dir_count++] = dir;
 }
 
-/* First readable `<dir>/<name>` over the -I directories, or NULL */
-static AoStr *lexSearchIncludeDirs(const char *name) {
-    for (int i = 0; i < lex_include_dir_count; ++i) {
-        AoStr *path = aoStrPrintf("%s/%s", lex_include_dirs[i], name);
+/* `-idirafter`: searched last, after hcc's own C headers, so a system
+ * include dir can supply a library's headers (zlib.h) while its libc
+ * headers stay shadowed by hcc-c's */
+static char *lex_include_dirs_after[LEX_MAX_INCLUDE_DIRS];
+static int lex_include_dir_after_count = 0;
+
+void lexAddIncludeDirAfter(char *dir) {
+    if (lex_include_dir_after_count >= LEX_MAX_INCLUDE_DIRS) {
+        loggerPanic("Too many -idirafter directories, the limit is %d\n",
+                LEX_MAX_INCLUDE_DIRS);
+    }
+    lex_include_dirs_after[lex_include_dir_after_count++] = dir;
+}
+
+static AoStr *lexSearchDirList(char **dirs, int count, const char *name) {
+    for (int i = 0; i < count; ++i) {
+        AoStr *path = aoStrPrintf("%s/%s", dirs[i], name);
         if (access(path->data, R_OK) == 0) return path;
         aoStrRelease(path);
     }
     return NULL;
+}
+
+/* First readable `<dir>/<name>` over the -I directories, or NULL */
+static AoStr *lexSearchIncludeDirs(const char *name) {
+    return lexSearchDirList(lex_include_dirs, lex_include_dir_count, name);
+}
+
+static AoStr *lexSearchIncludeDirsAfter(const char *name) {
+    return lexSearchDirList(lex_include_dirs_after,
+                            lex_include_dir_after_count, name);
+}
+
+/* `__has_include("x")` / `__has_include(<x>)`: would #include find it,
+ * searching in the same order lexInclude does */
+static int lexIncludeExists(Lexer *l, const char *name, int quoted) {
+    AoStr *p = NULL;
+    if (name[0] == '/') return access(name, R_OK) == 0;
+    if (quoted && l->cur_file && l->cur_file->filename) {
+        char *base = l->cur_file->filename->data;
+        char *slash = strrchr(base, '/');
+        p = slash ? aoStrPrintf("%.*s/%s", (int)(slash - base), base, name)
+                  : aoStrPrintf("%s", name);
+        int ok = access(p->data, R_OK) == 0;
+        aoStrRelease(p);
+        if (ok) return 1;
+    }
+    if ((p = lexSearchIncludeDirs(name))) { aoStrRelease(p); return 1; }
+    if (l->builtin_root) {
+        p = aoStrPrintf("%s/%s", l->builtin_root, name);
+        int ok = access(p->data, R_OK) == 0;
+        aoStrRelease(p);
+        if (ok) return 1;
+        p = aoStrPrintf("%s/hcc-c/%s", l->builtin_root, name);
+        ok = access(p->data, R_OK) == 0;
+        aoStrRelease(p);
+        if (ok) return 1;
+    }
+    if ((p = lexSearchIncludeDirsAfter(name))) { aoStrRelease(p); return 1; }
+    return 0;
+}
+
+/* The `__has_*` operators of #if. Their operand is not macro-expanded. */
+static int ppIsHasOperator(Lexeme *t) {
+    static const char *const names[] = {
+        "__has_include", "__has_include_next", "__has_attribute",
+        "__has_c_attribute", "__has_cpp_attribute", "__has_builtin",
+        "__has_feature", "__has_extension", "__has_warning",
+        "__has_declspec_attribute",
+    };
+    for (u64 i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
+        u64 n = strlen(names[i]);
+        if ((u64)t->len == n && !memcmp(t->start, names[i], n)) return 1;
+    }
+    return 0;
 }
 
 void lexInclude(Lexer *l) {
@@ -1691,6 +1766,11 @@ void lexInclude(Lexer *l) {
                 include_path = c_path;
             } else {
                 aoStrRelease(c_path);
+                AoStr *after = lexSearchIncludeDirsAfter(ident->data);
+                if (after) {
+                    aoStrRelease(include_path);
+                    include_path = after;
+                }
             }
         }
         aoStrRelease(ident);
@@ -1714,12 +1794,16 @@ void lexInclude(Lexer *l) {
                 include_path = joined;
             }
         }
-        /* `"x"` not beside the including file: try the -I directories */
-        if (include_path->data[0] != '/' &&
+        /* `"x"` not beside the including file: try the -I directories.
+         * Ask whether the name as WRITTEN is relative - the join above
+         * has made include_path absolute whenever the includer has a
+         * directory. */
+        if (next.start[0] != '/' &&
             access(include_path->data, R_OK) != 0)
         {
             AoStr *rel = aoStrDupRaw(next.start, next.len);
             AoStr *found = lexSearchIncludeDirs(rel->data);
+            if (!found) found = lexSearchIncludeDirsAfter(rel->data);
             aoStrRelease(rel);
             if (found) {
                 aoStrRelease(include_path);
@@ -2547,13 +2631,9 @@ static int ppEvalIf(Map *macro_defs, Lexer *l) {
         int is_defined = (t->tk_type == TK_KEYWORD && t->i64 == KW_DEFINED) ||
                          (t->tk_type == TK_IDENT && t->len == 7 &&
                           !memcmp(t->start, "defined", 7));
-        int is_has = t->tk_type == TK_IDENT &&
-                     ((t->len == 13 && !memcmp(t->start, "__has_include", 13)) ||
-                      (t->len == 18 && !memcmp(t->start, "__has_include_next", 18)) ||
-                      (t->len == 15 && !memcmp(t->start, "__has_attribute", 15)) ||
-                      (t->len == 14 && !memcmp(t->start, "__has_builtin", 14)) ||
-                      (t->len == 14 && !memcmp(t->start, "__has_feature", 14)) ||
-                      (t->len == 16 && !memcmp(t->start, "__has_extension", 16)));
+        int is_has = t->tk_type == TK_IDENT && ppIsHasOperator(t);
+        int is_has_include = is_has && t->len >= 13 &&
+                             !memcmp(t->start, "__has_include", 13);
         if (is_defined) {
             int paren = 0;
             Lexeme *name = NULL;
@@ -2571,16 +2651,35 @@ static int ppEvalIf(Map *macro_defs, Lexer *l) {
             continue;
         }
         if (is_has) {
-            /* Nothing is known to exist: skip the balanced operand */
+            /* No feature, builtin or attribute is claimed; an include
+             * exists if the search #include would do finds it. Skip the
+             * balanced operand either way. */
             int depth = 0;
+            AoStr *inc = is_has_include ? aoStrNew() : NULL;
+            int angle = 0, quoted = 0;
             while (i + 1 < raw->size) {
                 Lexeme *n = raw->entries[++i];
-                if (tokenPunctIs(n, '(')) depth++;
+                if (tokenPunctIs(n, '(')) { if (depth++ == 0) continue; }
                 else if (tokenPunctIs(n, ')') && --depth == 0) break;
+                if (!inc || depth != 1) continue;
+                if (n->tk_type == TK_STR && inc->len == 0 && !angle) {
+                    quoted = 1;
+                    aoStrCatPrintf(inc, "%.*s", n->len, n->start);
+                } else if (tokenPunctIs(n, '<') && !angle && !quoted) {
+                    angle = 1;
+                } else if (tokenPunctIs(n, '>') && angle) {
+                    angle = 2;
+                } else if (angle == 1) {
+                    aoStrCatPrintf(inc, "%.*s", n->len, n->start);
+                }
             }
             Lexeme *lit = lexemeCopy(t);
             lit->tk_type = TK_I64;
             lit->i64 = 0;
+            if (inc) {
+                if (inc->len) lit->i64 = lexIncludeExists(l, inc->data, quoted);
+                aoStrRelease(inc);
+            }
             vecPush(pre, lit);
             continue;
         }

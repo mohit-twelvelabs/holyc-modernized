@@ -12,8 +12,9 @@
 #                  a cc-built object.
 #   4. clib_use.HC: the header needs C's rules (variadics, declarators,
 #                  macro text), which apply per file.
-#   5. zlib_use.HC: the system's own zlib.h, unmodified, from HolyC (AOT,
-#                  -O, -jit); expected output from zlib_ref.c built by cc.
+#   5. zlib_use.HC: the system's own zlib.h, unmodified and found with
+#                  -idirafter, from HolyC (AOT, -O, -jit), z_stream too;
+#                  expected output from zlib_ref.c built by cc.
 #                  Skipped when no zlib.h is installed.
 #
 #   ./src/tests/interop/run.sh          (HCC=, CC= override)
@@ -99,20 +100,25 @@ for opt in "" "-O"; do
     check "clib_use.HC ${opt:-plain}: C header rules" "$HERE/clib_use.expected" "got_clib$opt"
 done
 
-# 5. A real third-party header. Only zlib.h and zconf.h go on -I: the
-#    rest of the system include dir is the other compiler's libc.
+# 4b. A quoted include not beside its includer falls back to -I
+echo "front=42" > qwant
+$H -jit -I "$HERE/qinc" -I "$HERE/qdeep" "$HERE/qinc_use.HC" > qgot 2>&1
+check "quoted include through -I" qwant qgot
+
+# 5. A real third-party header, found where the system keeps it.
+#    -idirafter puts that dir behind hcc-c, so the system's libc headers
+#    (stdio.h, ...) stay shadowed by hcc's and only zlib.h comes from it.
 ZH=""
 for d in /usr/include "$(xcrun --show-sdk-path 2>/dev/null)/usr/include"; do
-    [ -f "$d/zlib.h" ] && { ZH="$d"; break; }
+    [ -f "$d/zlib.h" ] && [ -f "$d/zconf.h" ] && { ZH="$d"; break; }
 done
 if [ -n "$ZH" ] && "$CC" -w "$HERE/zlib_ref.c" -lz -o zref 2>/dev/null; then
-    mkdir -p zinc && ln -sf "$ZH/zlib.h" "$ZH/zconf.h" zinc/
     ./zref > zwant
-    $H -I zinc -clibs=-lz "$HERE/zlib_use.HC" -o zhc 2>zhc.err && ./zhc > zgot
-    check "zlib_use.HC AOT: system zlib.h" zwant zgot
-    $H -O -I zinc -clibs=-lz "$HERE/zlib_use.HC" -o zhcO 2>/dev/null && ./zhcO > zgotO
+    $H -idirafter "$ZH" -clibs=-lz "$HERE/zlib_use.HC" -o zhc 2>zhc.err && ./zhc > zgot
+    check "zlib_use.HC AOT: system zlib.h + z_stream" zwant zgot
+    $H -O -idirafter "$ZH" -clibs=-lz "$HERE/zlib_use.HC" -o zhcO 2>/dev/null && ./zhcO > zgotO
     check "zlib_use.HC -O" zwant zgotO
-    $H -jit -I zinc -clibs=-lz "$HERE/zlib_use.HC" > zgotJ 2>/dev/null
+    $H -jit -idirafter "$ZH" -clibs=-lz "$HERE/zlib_use.HC" > zgotJ 2>/dev/null
     check "zlib_use.HC -jit (-clibs loads into the JIT)" zwant zgotJ
     [ -s zhc.err ] && cat zhc.err
 else
