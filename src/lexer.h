@@ -185,6 +185,8 @@
 /* C source: a constant object-like macro is substituted as it is read,
  * so a later #undef / #define of the name cannot reach back */
 #define CCF_C_SOURCE          (1<<10)
+/* Lexeme.pp_flags: the token came from a .c or .h file */
+#define LEXEME_FROM_C (1<<4)
 
 #define LEXEME_RAW_PUNCT              (1<<0)
 #define LEXEME_ENCODE_PUNCT           (1<<1)
@@ -201,7 +203,8 @@ typedef struct Lexeme {
     int col;
     char *start;
     int ishex;
-    /* Preprocessor flags, PP_NOEXPAND: never expand this identifier */
+    /* Preprocessor flags, PP_NOEXPAND: never expand this identifier;
+     * LEXEME_FROM_C: read from a C file (.c / .h), so parsed by C's rules */
     int pp_flags;
     /* Integer literal suffix: LEX_NUM_UNSIGNED (`u`), LEX_NUM_LONG (`l`) */
     int num_suffix;

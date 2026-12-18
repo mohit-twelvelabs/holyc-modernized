@@ -2484,7 +2484,12 @@ Ast *parsePostFixExpr(Cctrl *cc) {
         return NULL;
     }
 
-    if (parseIsFunctionCall(ast) && !(cc->flags & CCTRL_C_SOURCE)) {
+    if (parseIsFunctionCall(ast) && !(cc->flags & CCTRL_C_SOURCE) &&
+        !(ast->type && ast->type->kind == AST_TYPE_FUNC &&
+          tokenPunctIs(cctrlTokenPeek(cc), '(')))
+    {
+        /* HolyC: nothing follows a call, unless it returned a function
+         * pointer that is called in turn: `GetOp(1)(6, 7)` */
         return ast;
     }
 
@@ -2518,6 +2523,14 @@ Ast *parsePostFixExpr(Cctrl *cc) {
                 cctrlTokenExpect(cc,')');
                 ast = astCast(ast,type);
                 continue;
+            } else if (ast->kind != AST_CLASS_REF && ast->type &&
+                       ast->type->kind == AST_TYPE_FUNC) {
+                /* Not a type, so not a cast: call the function pointer */
+                Ast *call = parseCallValue(cc, ast);
+                if (call) {
+                    ast = call;
+                    continue;
+                }
             } else if (ast->kind == AST_CLASS_REF) { 
                 int len = strlen(ast->field);
                 Vec *argv = parseArgv(cc,ast,')',ast->field,len);

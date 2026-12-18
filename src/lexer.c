@@ -1877,6 +1877,17 @@ static PPMacro *ppLookup(Map *defs, Lexeme *t) {
     return NULL;
 }
 
+/* Is the lexer reading C: a C program, or a .c / .h file included
+ * into a HolyC one */
+static int lexInC(Lexer *l) {
+    if (l->flags & CCF_C_SOURCE) return 1;
+    if (!l->cur_file || !l->cur_file->filename) return 0;
+    AoStr *name = l->cur_file->filename;
+    return name->len >= 2 && name->data[name->len - 2] == '.' &&
+           (name->data[name->len - 1] == 'c' ||
+            name->data[name->len - 1] == 'h');
+}
+
 int lexIsTokenMacro(Lexeme *le) {
     return le && le->tk_type == TK_PP_MACRO;
 }
@@ -2379,7 +2390,7 @@ Lexeme *lexDefine(Map *macro_defs, Lexer *l) {
     /* C: a body of several tokens is text, `#define X 1 + 2` gives
      * `X * 3` == 7, so it is not folded to one value */
     if (!ppBodyIsConstant(macro_defs, tokens) ||
-        ((l->flags & CCF_C_SOURCE) && tokens->size > 1)) {
+        (lexInC(l) && tokens->size > 1)) {
         PPMacro *m = calloc(1, sizeof(PPMacro));
         m->name = ident->data;
         m->body = tokens;
@@ -2915,7 +2926,7 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                  * empty body expands to nothing */
                 Lexeme *flag = mapGetLen(macro_defs, t->start, t->len);
                 if (flag && flag->tk_type == -1) continue;
-                if (flag && (l->flags & CCF_C_SOURCE) &&
+                if (flag && lexInC(l) &&
                     flag->tk_type != TK_PP_MACRO)
                 {
                     /* Its value now, at the place it is used */
@@ -3045,7 +3056,15 @@ static char *ctTypeName(int f, s64 *kw) {
     return "I32";
 }
 
+static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l);
+
 Lexeme *lexToken(Map *macro_defs, Lexer *l) {
+    Lexeme *t = lexTokenInner(macro_defs, l);
+    if (t && lexInC(l)) t->pp_flags |= LEXEME_FROM_C;
+    return t;
+}
+
+static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l) {
     while (1) {
         Lexeme *t = lexTokenExpanded(macro_defs, l);
         if (!t || (l->flags & CCF_ASM_BLOCK)) return t;

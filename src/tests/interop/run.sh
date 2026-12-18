@@ -10,6 +10,8 @@
 #                  and callee split across cc and hcc.
 #   3. temple.HC:  HolyC including a C header via -I, linked against
 #                  a cc-built object.
+#   4. clib_use.HC: the header needs C's rules (variadics, declarators,
+#                  macro text), which apply per file.
 #
 #   ./src/tests/interop/run.sh          (HCC=, CC= override)
 set -u
@@ -83,6 +85,15 @@ for opt in "" "-O"; do
     "$CC" "temple_hc$opt.o" temple_cc.o $LINK -o "temple$opt" 2>/dev/null &&
         "./temple$opt" > "got_temple$opt"
     check "temple.HC ${opt:-plain} via -I" "$HERE/temple.expected" "got_temple$opt"
+done
+
+# 4. HolyC including a header that needs C's rules (per-file C mode)
+"$CC" -w -c "$HERE/clib.c" -I"$HERE" -o clib_cc.o
+for opt in "" "-O"; do
+    $H $opt -I "$HERE/cinc" -c "$HERE/clib_use.HC" -o "clib_use$opt.o" 2>"c$opt.err" || cat "c$opt.err"
+    "$CC" "clib_use$opt.o" clib_cc.o $LINK -o "clib_use$opt" 2>/dev/null &&
+        "./clib_use$opt" > "got_clib$opt"
+    check "clib_use.HC ${opt:-plain}: C header rules" "$HERE/clib_use.expected" "got_clib$opt"
 done
 
 if [ $fail -eq 0 ]; then

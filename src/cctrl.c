@@ -703,6 +703,10 @@ Lexeme *cctrlTokenGet(Cctrl *cc) {
         cc->lineno = token->line;
         ast_line_hint = token->line;
         ast_col_hint = token->col;
+        if (cc->lexer_ && !cc->c_program) {
+            if (token->pp_flags & LEXEME_FROM_C) cc->flags |= CCTRL_C_SOURCE;
+            else cc->flags &= ~(u64)CCTRL_C_SOURCE;
+        }
         /* Register the lexer's current file lazily; the id rides on
          * every astNew until the lexer crosses a file boundary. */
         if (cc->lexer_ && cc->lexer_->cur_file) {

@@ -78,6 +78,9 @@ int tokenRingBufferRewind(TokenRingBuffer *ring_buffer);
 
 typedef struct Cctrl {
     u64 flags;
+    /* The input file is C. Otherwise CCTRL_C_SOURCE follows the token
+     * being parsed: on inside a .c / .h file a HolyC program includes */
+    int c_program;
     /* The global environment for user defined types, functions and global
      * variables */
     Map *global_env;
