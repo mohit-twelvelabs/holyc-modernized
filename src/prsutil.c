@@ -174,11 +174,11 @@ AstType *parseGetType(Cctrl *cc, Lexeme *tok) {
     if (tok->tk_type != TK_IDENT && tok->tk_type != TK_KEYWORD) {
         return NULL;
     }
-    return cctrlGetKeyWord(cc,tok->start,tok->len);
+    return cctrlGetTypeOfToken(cc,tok);
 }
 
 int parseIsKeyword(Lexeme *tok, Cctrl *cc) {
-    return cctrlIsKeyword(cc,tok->start,tok->len) || NULL;
+    return cctrlGetTypeOfToken(cc,tok) != NULL;
 }
 
 int evalClassRef(Ast *ast, int offset) {

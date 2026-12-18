@@ -603,7 +603,7 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
         }
         if (tokenPunctIs(tok_name,'}')) {
             break;
-        } else if (cctrlIsKeyword(cc,tok_name->start,tok_name->len)) {
+        } else if ((cctrlGetTypeOfToken(cc,tok_name) != NULL)) {
             base_type = parseBaseDeclSpec(cc);
         } else if (name && !memcmp(name->data,tok_name->start,tok_name->len)) {
             base_type = parseBaseDeclSpec(cc);
@@ -3542,7 +3542,7 @@ extern_data:
                         is_static = 1;
                         peek = cctrlTokenGet(cc);
                     }
-                    if (!cctrlGetKeyWord(cc, peek->start, peek->len)) {
+                    if (!cctrlGetTypeOfToken(cc, peek)) {
                         cctrlRaiseException(cc,"Expected return type declaration got: '%.*s'",
                                 peek->len,peek->start);
                     }

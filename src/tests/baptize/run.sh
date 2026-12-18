@@ -35,7 +35,9 @@ CORPUS="$ROOT/build/corpus/c-testsuite/tests/single-exec"
 srcs=()
 for a in "$@"; do srcs+=("$(cd "$(dirname "$a")" && pwd)/$(basename "$a")"); done
 if [ ${#srcs[@]} -eq 0 ]; then
-    for f in "$ROOT"/src/tests/cdiff/*.c; do srcs+=("$f"); done
+    for f in "$ROOT"/src/tests/cdiff/*.c "$HERE"/cases/*.c; do
+        srcs+=("$f")
+    done
     if [ -d "$CORPUS" ]; then
         for f in "$CORPUS"/*.c; do
             n="$(basename "$f" .c)"

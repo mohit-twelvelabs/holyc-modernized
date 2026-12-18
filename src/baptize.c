@@ -86,6 +86,26 @@ static void bapFail(Bap *b, int line, const char *fmt, ...) {
 }
 static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent);
 static AoStr *bapDecl(Bap *b, AstType *type, const char *inner);
+
+/* HolyC's own words, free in C: `int class;`, `struct U8`, `reg(x)` */
+static int bapIsReserved(const char *name) {
+    static const char *words[] = {
+        "U0", "Bool", "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64",
+        "F32", "F64", "class", "public", "private", "reg", "noreg", "try",
+        "catch", "throw", "_extern", "atomic", "define", "ifdef", "ifndef",
+        "elifdef", "endif", "elif", "defined", "undef",
+    };
+    for (u64 i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if (!strcmp(words[i], name)) return 1;
+    }
+    return 0;
+}
+
+/* A C name as HolyC can write it: a reserved word gets a trailing `_` */
+static const char *bapId(const char *name) {
+    if (!name || !bapIsReserved(name)) return name;
+    return mprintf("%s_", name);
+}
 static AoStr *bapTypeName(Bap *b, AstType *t);
 
 /* ---------------- types ---------------- */
@@ -211,7 +231,7 @@ static void bapFields(Bap *b, AoStr *out, AstType *cls, Set *seen, int indent) {
             continue;
         }
         setAdd(seen, name);
-        AoStr *decl = bapDecl(b, f, name);
+        AoStr *decl = bapDecl(b, f, bapId(name));
         aoStrCatRepeat(out, " ", indent);
         if (f->bit_width > 0) {
             aoStrCatPrintf(out, "%s : %d;\n", decl->data, f->bit_width);
@@ -231,7 +251,8 @@ static AoStr *bapTypeName(Bap *b, AstType *t) {
         name = aoStrPrintf("Anon%d", ++b->anon);
     }
     /* C keeps tags apart from ordinary names; HolyC does not */
-    while (t->file_id == b->file_id && bapNameTaken(b, name->data)) {
+    while (t->file_id == b->file_id &&
+           (bapNameTaken(b, name->data) || bapIsReserved(name->data))) {
         name = aoStrPrintf("%s_t", name->data);
     }
     setAdd(b->names_used, strdup(name->data));
@@ -265,7 +286,7 @@ static AoStr *bapParams(Bap *b, Vec *params, int has_var_args) {
             }
             /* An unnamed C parameter gets a placeholder name */
             if (pname && !strncmp(pname, "_unknow", 7)) pname = NULL;
-            aoStrCatAoStr(out, bapDecl(b, pt, pname ? pname : ""));
+            aoStrCatAoStr(out, bapDecl(b, pt, pname ? bapId(pname) : ""));
         }
     }
     if (has_var_args) {
@@ -674,7 +695,7 @@ static AoStr *bapInit(Bap *b, Ast *init, AstType *t) {
                 if (v && !(v->flags & AST_FLAG_INIT_GAP)) {
                     AoStr *val = et ? bapInit(b, v, et) : bapExpr(b, v);
                     val = bapAt(val, b->lvl, LV_BINARY);
-                    s = aoStrPrintf(".%s = %s", bapFieldNameAt(it_t, k), val->data);
+                    s = aoStrPrintf(".%s = %s", bapId(bapFieldNameAt(it_t, k)), val->data);
                 }
             } else {
                 s = et ? bapInit(b, e, et) : bapExpr(b, e);
@@ -710,7 +731,7 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             /* sval keeps the literal as written, escapes and all */
             return aoStrPrintf("\"%s\"", ast->sval->data);
         case AST_LVAR:
-            return aoStrDup(ast->lname);
+            return aoStrPrintf("%s", bapId(ast->lname->data));
         case AST_GVAR: {
             /* a compound literal at file scope, printed where it was */
             Ast *lit = b->literals ? mapGet(b->literals, ast->gname->data) : NULL;
@@ -721,16 +742,16 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
                 b->lvl = LV_POSTFIX;
                 return aoStrPrintf("(%s)%s", bapTypeStr(b, t)->data, init->data);
             }
-            return aoStrDup(ast->gname);
+            return aoStrPrintf("%s", bapId(ast->gname->data));
         }
         case AST_FUNC:
         case AST_FUN_PROTO:
         case AST_EXTERN_FUNC:
             /* In HolyC a bare function name calls it */
             b->lvl = LV_UNARY;
-            return aoStrPrintf("&%s", ast->fname->data);
+            return aoStrPrintf("&%s", bapId(ast->fname->data));
         case AST_FUNPTR:
-            return aoStrDup(ast->fname);
+            return aoStrPrintf("%s", bapId(ast->fname->data));
         case AST_FUNCALL:
         case AST_ASM_FUNCALL: {
             Vec *params = NULL;
@@ -742,11 +763,11 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             }
             AoStr *args = bapArgs(b, ast->args, params);
             b->lvl = LV_POSTFIX;
-            return aoStrPrintf("%s(%s)", ast->fname->data, args->data);
+            return aoStrPrintf("%s(%s)", bapId(ast->fname->data), args->data);
         }
         case AST_FUNPTR_CALL: {
             AoStr *callee = ast->ref ? bapOperand(b, ast->ref, LV_POSTFIX)
-                                     : aoStrDup(ast->fname);
+                                     : aoStrPrintf("%s", bapId(ast->fname->data));
             AstType *ft = ast->ref ? ast->ref->type : NULL;
             if (ft && ft->kind == AST_TYPE_POINTER) ft = ft->ptr;
             Vec *params = ft && ft->kind == AST_TYPE_FUNC ? ft->params : NULL;
@@ -760,10 +781,10 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             if (cls->kind == AST_UNOP && cls->unop == AST_UN_OP_DEREF &&
                 cls->deref_symbol == TK_ARROW) {
                 AoStr *p = bapOperand(b, cls->operand, LV_POSTFIX);
-                s = aoStrPrintf("%s->%s", p->data, ast->field);
+                s = aoStrPrintf("%s->%s", p->data, bapId(ast->field));
             } else {
                 AoStr *o = bapOperand(b, cls, LV_POSTFIX);
-                s = aoStrPrintf("%s.%s", o->data, ast->field);
+                s = aoStrPrintf("%s.%s", o->data, bapId(ast->field));
             }
             b->lvl = LV_POSTFIX;
             return s;
@@ -851,9 +872,10 @@ static void bapIndent(AoStr *out, int indent) {
 
 static AoStr *bapDeclStmt(Bap *b, Ast *ast) {
     Ast *v = ast->declvar;
-    char *name = v->kind == AST_LVAR ? v->lname->data
-               : v->kind == AST_GVAR ? v->gname->data
-               : v->fname ? v->fname->data : "";
+    const char *name = v->kind == AST_LVAR ? v->lname->data
+                     : v->kind == AST_GVAR ? v->gname->data
+                     : v->fname ? v->fname->data : "";
+    name = bapId(name);
     bapDefine(b, v->type);
     AoStr *d = bapDecl(b, v->type, name);
     if (v->kind == AST_GVAR && v->is_static) {
@@ -1140,7 +1162,7 @@ static u32 bapFileId(Cctrl *cc, const char *infile) {
 static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only, List *statics) {
     AstType *ft = fn->type;
     AoStr *params = bapParams(b, fn->params, fn->has_var_args);
-    AoStr *head = aoStrPrintf("%s(%s)", fn->fname->data, params->data);
+    AoStr *head = aoStrPrintf("%s(%s)", bapId(fn->fname->data), params->data);
     AstType *ret = ft ? ft->rettype : NULL;
     bapDefine(b, ret);
     AoStr *decl = bapDecl(b, ret, head->data);

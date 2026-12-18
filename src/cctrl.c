@@ -1496,12 +1496,13 @@ Ast *cctrlGetVar(Cctrl *cc, char *varname, int len) {
     return NULL;
 }
 
-AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
+static AstType *cctrlGetKeyWordInternal(Cctrl *cc, char *name, int len,
+                                        int builtins) {
     AstType *type;
     assert(name != NULL);
     /* The `#if` evaluator's Cctrl has no symbol tables: nothing is a type */
     if (cc->symbol_table == NULL) return NULL;
-    if ((type = mapGetLen(cc->symbol_table, name, len)) != NULL) {
+    if (builtins && (type = mapGetLen(cc->symbol_table, name, len)) != NULL) {
         return type;
     }
     /* C: struct and union tags live apart from ordinary names, so
@@ -1525,6 +1526,19 @@ AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
         return type;
     }
     return NULL;
+}
+
+AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
+    return cctrlGetKeyWordInternal(cc, name, len, 1);
+}
+
+/* The type `tok` names, if any. A builtin type's name is a keyword, so
+ * an identifier spelled like one - `U8` or `I64` in C, where those are
+ * free for the program's own names - is never the builtin */
+AstType *cctrlGetTypeOfToken(Cctrl *cc, Lexeme *tok) {
+    if (!tok) return NULL;
+    return cctrlGetKeyWordInternal(cc, tok->start, tok->len,
+                                   tok->tk_type != TK_IDENT);
 }
 
 int cctrlIsKeyword(Cctrl *cc, char *name, int len) {

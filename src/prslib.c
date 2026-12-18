@@ -569,7 +569,7 @@ int parseIsTypeStart(Cctrl *cc, Lexeme *tok) {
         }
     }
     if (tok->tk_type != TK_IDENT && tok->tk_type != TK_KEYWORD) return 0;
-    return cctrlIsKeyword(cc, tok->start, tok->len);
+    return cctrlGetTypeOfToken(cc, tok) != NULL;
 }
 
 /* `struct Tag`, `struct Tag {...}` or `struct {...}` (and `union`) in a
@@ -1613,7 +1613,7 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
     /* Is a function call if the next char is '(' and the peek is not a
      * type. peek == NULL (end of input) counts as a call attempt - the
      * argument parser raises the unterminated-`(` diagnostic. */
-    if (peek == NULL || !cctrlIsKeyword(cc,peek->start,peek->len)) {
+    if (peek == NULL || !(cctrlGetTypeOfToken(cc,peek) != NULL)) {
         return parseFunctionArguments(cc,name,len,')');
     }
 
@@ -2517,7 +2517,7 @@ Ast *parseAlignof(Cctrl *cc) {
         cctrlRaiseException(cc, "Unexpected end of input after `alignof`");
     }
     if (tokenPunctIs(tok,'(') && peek &&
-        cctrlIsKeyword(cc,peek->start,peek->len)) {
+        (cctrlGetTypeOfToken(cc,peek) != NULL)) {
         type = parseFullType(cc);
         cctrlTokenExpect(cc,')');
     } else {
@@ -2537,7 +2537,7 @@ Ast *parseTypeof(Cctrl *cc) {
     Lexeme *peek = cctrlTokenPeek(cc);
     AstType *type = NULL;
 
-    if (tokenPunctIs(tok,'(') && cctrlIsKeyword(cc,peek->start,peek->len)) {
+    if (tokenPunctIs(tok,'(') && (cctrlGetTypeOfToken(cc,peek) != NULL)) {
         type = parseFullType(cc);
         cctrlTokenExpect(cc,')');
     } else {
@@ -2602,7 +2602,7 @@ Ast *parsePostFixExpr(Cctrl *cc) {
                 cctrlRaiseException(cc,
                         "Unexpected end of input after '('");
             }
-            if (cctrlIsKeyword(cc,peek->start,peek->len)) {
+            if ((cctrlGetTypeOfToken(cc,peek) != NULL)) {
                 type = parseDeclSpec(cc);
                 cctrlTokenExpect(cc,')');
                 ast = astCast(ast,type);

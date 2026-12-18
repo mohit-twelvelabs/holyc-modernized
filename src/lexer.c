@@ -3171,10 +3171,47 @@ Lexeme *lexToken(Map *macro_defs, Lexer *l) {
     return t;
 }
 
+/* HolyC's own words, which C leaves free for names: `int class;`,
+ * `struct U8 {...}`, `void reg(void)` */
+static int lexIsHolyCOnlyWord(Lexeme *t) {
+    static const char *words[] = {
+        "U0", "Bool", "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64",
+        "F32", "F64", "class", "public", "private", "reg", "noreg", "try",
+        "catch", "throw", "_extern", "atomic",
+    };
+    if (t->tk_type != TK_KEYWORD) return 0;
+    for (u64 i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        if ((int)strlen(words[i]) == t->len &&
+            !memcmp(words[i], t->start, t->len)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Reading a .HC / .HH file - tos.HH in a C program, say */
+static int lexInHolyCFile(Lexer *l) {
+    if (!l->cur_file || !l->cur_file->filename) return 0;
+    AoStr *name = l->cur_file->filename;
+    return name->len >= 3 && name->data[name->len - 3] == '.' &&
+           (name->data[name->len - 2] == 'H' ||
+            name->data[name->len - 2] == 'h') &&
+           (name->data[name->len - 1] == 'C' ||
+            name->data[name->len - 1] == 'H' ||
+            name->data[name->len - 1] == 'c' ||
+            name->data[name->len - 1] == 'h');
+}
+
 static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l) {
     while (1) {
         Lexeme *t = lexTokenExpanded(macro_defs, l);
         if (!t || (l->flags & CCF_ASM_BLOCK)) return t;
+
+        if (lexIsHolyCOnlyWord(t) && lexInC(l) && !lexInHolyCFile(l)) {
+            t->tk_type = TK_IDENT;
+            t->i64 = 0;
+            return t;
+        }
 
         if (ctIsDropped(t)) continue;
 
