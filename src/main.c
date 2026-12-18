@@ -102,6 +102,48 @@ static AoStr *linkLibFlags(Cctrl *cc) {
     return flags;
 }
 
+/* `-clibs` is a linker command line, so the AOT link takes it
+ * verbatim; the JIT has no linker and loads only what `#link` puts on
+ * cc's lists. Put each `-lNAME` and each shared object path in
+ * `-clibs` on those lists so `-jit` and the REPL load them too. Anything
+ * else (-L, -framework, flags) means nothing to dlopen and is skipped. */
+static void jitAdoptClibs(Cctrl *cc, const char *clibs) {
+    if (!clibs) return;
+    const char *p = clibs;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0) continue;
+        AoStr *tok = aoStrDupRaw((char *)start, len);
+        List **libs = NULL;
+        AoStr *name = NULL;
+        if (len > 2 && tok->data[0] == '-' && tok->data[1] == 'l') {
+            libs = &cc->link_libs;
+            name = aoStrDupRaw(tok->data + 2, len - 2);
+        } else if (tok->data[0] != '-' &&
+                   ((len > 6 && !strcmp(tok->data + len - 6, ".dylib")) ||
+                    (len > 3 && !strcmp(tok->data + len - 3, ".so")) ||
+                    strstr(tok->data, ".so.") != NULL))
+        {
+            libs = &cc->shared_object_files;
+            name = aoStrDupRaw(tok->data, len);
+        }
+        aoStrRelease(tok);
+        if (!libs) continue;
+        if (*libs == NULL) *libs = listNew();
+        int seen = 0;
+        List *have_list = *libs;
+        listForEach(have_list) {
+            AoStr *have = it->value;
+            if (!strcmp(have->data, name->data)) { seen = 1; break; }
+        }
+        if (seen) aoStrRelease(name);
+        else listAppend(*libs, name);
+    }
+}
+
 int hccLibInit(Cctrl *cc, hccLib *lib, CliArgs *args, char *name) {
     AoStr *dylib_cmd = aoStrNew();
     AoStr *stylib_cmd = aoStrNew();
@@ -473,6 +515,7 @@ int main(int argc, char **argv) {
      * key off them. The REPL runs on the JIT, so it counts. */
     if (args.jit || args.repl) {
         cctrlAddDefine(cc, "__HCC_JIT__");
+        jitAdoptClibs(cc, args.clibs);
     } else {
         cctrlAddDefine(cc, "__HCC_AOT__");
     }

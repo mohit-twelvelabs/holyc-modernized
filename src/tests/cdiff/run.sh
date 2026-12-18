@@ -17,7 +17,7 @@ PREFIX="$ROOT/build/test-prefix"
 mkdir -p "$PREFIX/include" "$PREFIX/lib" "$ROOT/build/test-lib"
 cp "$ROOT/src/holyc-lib/tos.HH" "$PREFIX/include/tos.HH"
 mkdir -p "$PREFIX/include/hcc-c"
-cp "$ROOT"/src/holyc-lib/c/*.h "$PREFIX/include/hcc-c/"
+cp -R "$ROOT"/src/holyc-lib/c/. "$PREFIX/include/hcc-c/"
 if ! (cd "$ROOT/build/test-lib" &&
       "$HCC" -fPIC -lib tos --install-dir="$PREFIX" \
              "$ROOT/src/holyc-lib/all.HC") >"$TMP/libtos.log" 2>&1; then

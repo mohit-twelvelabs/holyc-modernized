@@ -2,7 +2,10 @@
 #define __HCC_TIME_H
 #include <stddef.h>
 
+#ifndef __HCC_TIME_T
+#define __HCC_TIME_T
 typedef long time_t;
+#endif
 typedef unsigned long clock_t;
 #ifdef __APPLE__
 #define CLOCKS_PER_SEC 1000000

@@ -12,6 +12,9 @@
 #                  a cc-built object.
 #   4. clib_use.HC: the header needs C's rules (variadics, declarators,
 #                  macro text), which apply per file.
+#   5. zlib_use.HC: the system's own zlib.h, unmodified, from HolyC (AOT,
+#                  -O, -jit); expected output from zlib_ref.c built by cc.
+#                  Skipped when no zlib.h is installed.
 #
 #   ./src/tests/interop/run.sh          (HCC=, CC= override)
 set -u
@@ -25,7 +28,7 @@ trap 'rm -rf "$TMP"' EXIT
 PREFIX="$ROOT/build/test-prefix"
 mkdir -p "$PREFIX/include/hcc-c" "$PREFIX/lib" "$ROOT/build/test-lib"
 cp "$ROOT/src/holyc-lib/tos.HH" "$PREFIX/include/tos.HH"
-cp "$ROOT"/src/holyc-lib/c/*.h "$PREFIX/include/hcc-c/"
+cp -R "$ROOT"/src/holyc-lib/c/. "$PREFIX/include/hcc-c/"
 if ! (cd "$ROOT/build/test-lib" &&
       "$HCC" -fPIC -lib tos --install-dir="$PREFIX" \
              "$ROOT/src/holyc-lib/all.HC") >"$TMP/libtos.log" 2>&1; then
@@ -95,6 +98,26 @@ for opt in "" "-O"; do
         "./clib_use$opt" > "got_clib$opt"
     check "clib_use.HC ${opt:-plain}: C header rules" "$HERE/clib_use.expected" "got_clib$opt"
 done
+
+# 5. A real third-party header. Only zlib.h and zconf.h go on -I: the
+#    rest of the system include dir is the other compiler's libc.
+ZH=""
+for d in /usr/include "$(xcrun --show-sdk-path 2>/dev/null)/usr/include"; do
+    [ -f "$d/zlib.h" ] && { ZH="$d"; break; }
+done
+if [ -n "$ZH" ] && "$CC" -w "$HERE/zlib_ref.c" -lz -o zref 2>/dev/null; then
+    mkdir -p zinc && ln -sf "$ZH/zlib.h" "$ZH/zconf.h" zinc/
+    ./zref > zwant
+    $H -I zinc -clibs=-lz "$HERE/zlib_use.HC" -o zhc 2>zhc.err && ./zhc > zgot
+    check "zlib_use.HC AOT: system zlib.h" zwant zgot
+    $H -O -I zinc -clibs=-lz "$HERE/zlib_use.HC" -o zhcO 2>/dev/null && ./zhcO > zgotO
+    check "zlib_use.HC -O" zwant zgotO
+    $H -jit -I zinc -clibs=-lz "$HERE/zlib_use.HC" > zgotJ 2>/dev/null
+    check "zlib_use.HC -jit (-clibs loads into the JIT)" zwant zgotJ
+    [ -s zhc.err ] && cat zhc.err
+else
+    echo "skip zlib_use.HC: no zlib.h"
+fi
 
 if [ $fail -eq 0 ]; then
     printf "interop: \033[0;32m%d passed\033[0m, 0 failed\n" $pass

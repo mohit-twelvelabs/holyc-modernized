@@ -26,7 +26,7 @@ git -C "$SRC" checkout -q "$PIN" 2>/dev/null ||
 PREFIX="$ROOT/build/test-prefix"
 mkdir -p "$PREFIX/include/hcc-c" "$PREFIX/lib" "$ROOT/build/test-lib"
 cp "$ROOT/src/holyc-lib/tos.HH" "$PREFIX/include/tos.HH"
-cp "$ROOT"/src/holyc-lib/c/*.h "$PREFIX/include/hcc-c/"
+cp -R "$ROOT"/src/holyc-lib/c/. "$PREFIX/include/hcc-c/"
 (cd "$ROOT/build/test-lib" &&
  "$HCC" -fPIC -lib tos --install-dir="$PREFIX" "$ROOT/src/holyc-lib/all.HC") \
     >/dev/null 2>&1 || { echo "error: failed to build libtos" >&2; exit 1; }

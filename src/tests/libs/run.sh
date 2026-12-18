@@ -22,7 +22,7 @@ tinyexpr|https://github.com/codeplea/tinyexpr.git|ba2e32bbcc2d1e644a7e132d24c2f5
 PREFIX="$ROOT/build/test-prefix"
 mkdir -p "$PREFIX/include/hcc-c" "$PREFIX/lib" "$ROOT/build/test-lib" "$LIBS"
 cp "$ROOT/src/holyc-lib/tos.HH" "$PREFIX/include/tos.HH"
-cp "$ROOT"/src/holyc-lib/c/*.h "$PREFIX/include/hcc-c/"
+cp -R "$ROOT"/src/holyc-lib/c/. "$PREFIX/include/hcc-c/"
 (cd "$ROOT/build/test-lib" &&
  "$HCC" -fPIC -lib tos --install-dir="$PREFIX" "$ROOT/src/holyc-lib/all.HC") \
     >/dev/null 2>&1 || { echo "error: failed to build libtos" >&2; exit 1; }
