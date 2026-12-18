@@ -295,10 +295,12 @@ compiles and runs with the same result. It prints the program hcc parsed,
 not the source text: C's integer conversions become explicit casts, and
 `struct`s and `union`s become `class`es and `union`s. Macros, comments,
 `enum` and `typedef` names do not survive (their values do).
-`#include`d headers stay C, which HolyC can include: the output keeps the
-`#include`s, `#define`s and `#undef`s the C file executed before its last
-`#include`, so only the active `#if` branch counts and a
-`#define X_IMPLEMENTATION` still reaches its header. A construct it cannot
+`#include`d headers stay C, which HolyC can include, and keep their own
+names (`s.class` works from HolyC; the C file's own `class` becomes
+`class_`). Only the `#include`s of the active `#if` branches are kept.
+When the C file `#define`s something before an `#include`, such as
+`#define X_IMPLEMENTATION`, those lines go verbatim into a C header beside
+the output, `file.baptize.h`, which the HolyC includes. A construct it cannot
 express yet is an error naming the line. `src/tests/baptize/run.sh` checks
 the output against the C compiler's on 240+ programs, cJSON, jsmn and
 tinyexpr included; outside those, compare a converted program's output

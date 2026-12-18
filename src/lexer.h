@@ -319,6 +319,8 @@ char *lexemeToString(Lexeme *tok);
 AoStr *lexemeToAoStr(Lexeme *tok);
 void lexReleaseAllFiles(Lexer *l);
 int tokenPunctIs(Lexeme *tok, s64 ch);
+/* After `.` / `->` any word names a field: a C header's `s.class` */
+int tokenIsFieldName(Lexeme *tok);
 int tokenKwIs(Lexeme *tok, s64 kw);
 int tokenIdentIs(Lexeme *tok, char *ident, int len);
 void lexemeFree(void *_le);

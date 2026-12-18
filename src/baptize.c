@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "aostr.h"
@@ -102,9 +103,29 @@ static int bapIsReserved(const char *name) {
 }
 
 /* A C name as HolyC can write it: a reserved word gets a trailing `_` */
+static Set *bap_header_names;
+static u32 bap_main_id;
+
 /* A HolyC word used as a C name gets a `_`. So that no two names meet,
  * a name that is such a word plus underscores gets one more: `reg` is
  * `reg_`, `reg_` is `reg__` */
+/* Globals and functions a header declares, and the C file's id: what
+ * a header declares is printed as the header spells it, since the
+ * header stays C */
+
+static void bapHeaderNames(Cctrl *cc, u32 main_id) {
+    bap_header_names = setNew(32, &set_cstring_type);
+    bap_main_id = main_id;
+    MapIter gi;
+    mapIterInit(cc->global_env, &gi);
+    while (mapIterNext(&gi)) {
+        Ast *a = gi.node->value;
+        if (a && a->file_id && a->file_id != main_id) {
+            setAdd(bap_header_names, strndup(gi.node->key, gi.node->key_len));
+        }
+    }
+}
+
 static const char *bapId(const char *name) {
     if (!name) return name;
     size_t len = strlen(name);
@@ -114,7 +135,28 @@ static const char *bapId(const char *name) {
     memcpy(base, name, len);
     base[len] = '\0';
     if (!bapIsReserved(base)) return name;
-    return mprintf("%s_", name);
+    /* Shift past the header's own names of the family too: a header
+     * global `class_` keeps its name, the C file's `class` is `class__` */
+    int shift = 1;
+    if (bap_header_names) {
+        for (int m = 1; m < 16; ++m) {
+            char *h = mprintf("%s%.*s", base, m, "________________");
+            if (setHas(bap_header_names, h)) shift = m + 1;
+        }
+    }
+    return mprintf("%s%.*s", name, shift, "________________");
+}
+
+static const char *bapIdGlobal(const char *name) {
+    if (name && bap_header_names && setHas(bap_header_names, (void *)name)) {
+        return name;
+    }
+    return bapId(name);
+}
+
+static const char *bapIdField(AstType *cls, const char *name) {
+    if (cls && cls->file_id && cls->file_id != bap_main_id) return name;
+    return bapId(name);
 }
 static AoStr *bapTypeName(Bap *b, AstType *t);
 
@@ -720,7 +762,7 @@ static AoStr *bapInit(Bap *b, Ast *init, AstType *t) {
                 if (v && !(v->flags & AST_FLAG_INIT_GAP)) {
                     AoStr *val = et ? bapInit(b, v, et) : bapExpr(b, v);
                     val = bapAt(val, b->lvl, LV_BINARY);
-                    s = aoStrPrintf(".%s = %s", bapId(bapFieldNameAt(it_t, k)), val->data);
+                    s = aoStrPrintf(".%s = %s", bapIdField(it_t, bapFieldNameAt(it_t, k)), val->data);
                 }
             } else {
                 s = et ? bapInit(b, e, et) : bapExpr(b, e);
@@ -767,16 +809,16 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
                 b->lvl = LV_POSTFIX;
                 return aoStrPrintf("(%s)%s", bapTypeStr(b, t)->data, init->data);
             }
-            return aoStrPrintf("%s", bapId(ast->gname->data));
+            return aoStrPrintf("%s", bapIdGlobal(ast->gname->data));
         }
         case AST_FUNC:
         case AST_FUN_PROTO:
         case AST_EXTERN_FUNC:
             /* In HolyC a bare function name calls it */
             b->lvl = LV_UNARY;
-            return aoStrPrintf("&%s", bapId(ast->fname->data));
+            return aoStrPrintf("&%s", bapIdGlobal(ast->fname->data));
         case AST_FUNPTR:
-            return aoStrPrintf("%s", bapId(ast->fname->data));
+            return aoStrPrintf("%s", bapIdGlobal(ast->fname->data));
         case AST_FUNCALL:
         case AST_ASM_FUNCALL: {
             Vec *params = NULL;
@@ -788,11 +830,11 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             }
             AoStr *args = bapArgs(b, ast->args, params);
             b->lvl = LV_POSTFIX;
-            return aoStrPrintf("%s(%s)", bapId(ast->fname->data), args->data);
+            return aoStrPrintf("%s(%s)", bapIdGlobal(ast->fname->data), args->data);
         }
         case AST_FUNPTR_CALL: {
             AoStr *callee = ast->ref ? bapOperand(b, ast->ref, LV_POSTFIX)
-                                     : aoStrPrintf("%s", bapId(ast->fname->data));
+                                     : aoStrPrintf("%s", bapIdGlobal(ast->fname->data));
             AstType *ft = ast->ref ? ast->ref->type : NULL;
             if (ft && ft->kind == AST_TYPE_POINTER) ft = ft->ptr;
             Vec *params = ft && ft->kind == AST_TYPE_FUNC ? ft->params : NULL;
@@ -806,10 +848,10 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             if (cls->kind == AST_UNOP && cls->unop == AST_UN_OP_DEREF &&
                 cls->deref_symbol == TK_ARROW) {
                 AoStr *p = bapOperand(b, cls->operand, LV_POSTFIX);
-                s = aoStrPrintf("%s->%s", p->data, bapId(ast->field));
+                s = aoStrPrintf("%s->%s", p->data, bapIdField(cls->type, ast->field));
             } else {
                 AoStr *o = bapOperand(b, cls, LV_POSTFIX);
-                s = aoStrPrintf("%s.%s", o->data, bapId(ast->field));
+                s = aoStrPrintf("%s.%s", o->data, bapIdField(cls->type, ast->field));
             }
             b->lvl = LV_POSTFIX;
             return s;
@@ -909,7 +951,7 @@ static AoStr *bapDeclStmt(Bap *b, Ast *ast) {
     const char *name = v->kind == AST_LVAR ? v->lname->data
                      : v->kind == AST_GVAR ? v->gname->data
                      : v->fname ? v->fname->data : "";
-    name = bapId(name);
+    name = v->kind == AST_LVAR ? bapId(name) : bapIdGlobal(name);
     bapDefine(b, v->type);
     AoStr *d = bapDecl(b, v->type, name);
     if (v->kind == AST_GVAR && v->is_static) {
@@ -1156,24 +1198,80 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
 
 /* ---------------- the file ---------------- */
 
-static int bapIsInclude(AoStr *line) {
+/* The directive word of a logged line: "include", "define", "undef" */
+static char *bapDirective(AoStr *line, int *len) {
     char *p = line->data;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p++ != '#') return 0;
+    if (*p == '#') p++;
     while (*p == ' ' || *p == '\t') p++;
-    return !strncmp(p, "include", 7);
+    char *w = p;
+    while (isalpha((unsigned char)*p)) p++;
+    *len = (int)(p - w);
+    return w;
+}
+
+static int bapIsInclude(AoStr *line) {
+    int len;
+    char *w = bapDirective(line, &len);
+    return len == 7 && !strncmp(w, "include", 7);
+}
+
+/* The name a `#define` line defines, or NULL */
+static char *bapDefinedName(AoStr *line) {
+    int len;
+    char *w = bapDirective(line, &len);
+    if (len != 6 || strncmp(w, "define", 6)) return NULL;
+    char *p = w + len;
+    while (*p == ' ' || *p == '\t') p++;
+    char *n = p;
+    while (isalnum((unsigned char)*p) || *p == '_') p++;
+    return p > n ? strndup(n, p - n) : NULL;
 }
 
 /* The #include, #define and #undef lines the C file executed, up to
  * its last #include: the defines can steer the headers
- * (`#define X_IMPLEMENTATION`), the code itself is already expanded */
-static AoStr *bapIncludes(Cctrl *cc) {
+ * (`#define X_IMPLEMENTATION`), the code itself is already expanded.
+ * A define is C, so when there is one the lines go, verbatim, to a C
+ * header beside the output, `<out>.baptize.h`, which the HolyC
+ * includes; the C file's own macros are then undefined again */
+static AoStr *bapIncludes(Cctrl *cc, const char *outfile) {
     AoStr *out = aoStrNew();
     Vec *log = cc->lexer_ ? cc->lexer_->pp_log : NULL;
     if (!log) return out;
     s64 last = -1;
+    int directives = 0;
     for (u64 i = 0; i < log->size; ++i) {
         if (bapIsInclude(log->entries[i])) last = (s64)i;
+    }
+    for (s64 i = 0; i <= last; ++i) {
+        if (!bapIsInclude(log->entries[i])) directives = 1;
+    }
+    if (directives && outfile && strcmp(outfile, "-")) {
+        size_t n = strlen(outfile);
+        if (n > 3 && !strcasecmp(outfile + n - 3, ".HC")) n -= 3;
+        char *side = mprintf("%.*s.baptize.h", (int)n, outfile);
+        FILE *fp = fopen(side, "w");
+        if (fp) {
+            fprintf(fp, "/* The C preprocessor lines %s ran, kept as C for "
+                        "its HolyC */\n", cc->lexer_->pp_log_file);
+            for (s64 i = 0; i <= last; ++i) {
+                AoStr *line = log->entries[i];
+                fprintf(fp, "%s\n", line->data);
+            }
+            fclose(fp);
+            char *base = strrchr(side, '/');
+            aoStrCatPrintf(out, "#include \"%s\"\n", base ? base + 1 : side);
+            Set *undone = setNew(8, &set_cstring_type);
+            for (s64 i = 0; i <= last; ++i) {
+                char *name = bapDefinedName(log->entries[i]);
+                if (!name || bapIsReserved(name) || setHas(undone, name)) {
+                    continue;
+                }
+                setAdd(undone, name);
+                aoStrCatPrintf(out, "#undef %s\n", name);
+            }
+            return out;
+        }
     }
     for (s64 i = 0; i <= last; ++i) {
         AoStr *line = log->entries[i];
@@ -1200,7 +1298,7 @@ static u32 bapFileId(Cctrl *cc, const char *infile) {
 static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only, List *statics) {
     AstType *ft = fn->type;
     AoStr *params = bapParams(b, fn->params, fn->has_var_args);
-    AoStr *head = aoStrPrintf("%s(%s)", bapId(fn->fname->data), params->data);
+    AoStr *head = aoStrPrintf("%s(%s)", bapIdGlobal(fn->fname->data), params->data);
     AstType *ret = ft ? ft->rettype : NULL;
     bapDefine(b, ret);
     AoStr *decl = bapDecl(b, ret, head->data);
@@ -1232,12 +1330,13 @@ static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only, List *statics) {
     return out;
 }
 
-AoStr *baptize(Cctrl *cc, const char *infile) {
+AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
     Bap b;
     memset(&b, 0, sizeof(b));
     b.cc = cc;
     b.infile = infile;
     b.file_id = bapFileId(cc, infile);
+    bapHeaderNames(cc, b.file_id);
     b.fwd = aoStrNew();
     b.defs = aoStrNew();
     b.type_names = mapNew(32, &map_uint_to_uint_type);
@@ -1316,7 +1415,7 @@ AoStr *baptize(Cctrl *cc, const char *infile) {
 
     AoStr *out = aoStrNew();
     aoStrCatPrintf(out, "// Baptized from %s by `hcc -baptize`\n", infile);
-    AoStr *inc = bapIncludes(cc);
+    AoStr *inc = bapIncludes(cc, outfile);
     if (inc->len) aoStrCatPrintf(out, "%s\n", inc->data);
     if (b.fwd->len) aoStrCatPrintf(out, "%s\n", b.fwd->data);
     aoStrCatAoStr(out, b.defs);

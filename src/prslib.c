@@ -1989,7 +1989,7 @@ Ast *parseGetClassField(Cctrl *cc, Ast *cls) {
         cctrlRaiseException(cc,
                 "Unexpected end of input after '->' or '.'");
     }
-    if (tok->tk_type != TK_IDENT) {
+    if (!tokenIsFieldName(tok)) {
         cctrlRaiseExceptionFromTo(cc,NULL,'-',*tok->start,"Expected class member got %s `%.*s`",
                             lexemeTypeToString(tok->tk_type),
                             tok->len,

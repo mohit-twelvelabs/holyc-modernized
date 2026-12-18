@@ -382,6 +382,13 @@ void lexSetBuiltinRoot(Lexer *l, char *root) {
 }
 
 /* Is the lexeme both of type TK_PUNCT and does 'ch' match */
+int tokenIsFieldName(Lexeme *tok) {
+    if (!tok) return 0;
+    if (tok->tk_type == TK_IDENT) return 1;
+    return tok->tk_type == TK_KEYWORD && tok->len > 0 &&
+           (isalpha((unsigned char)tok->start[0]) || tok->start[0] == '_');
+}
+
 int tokenPunctIs(Lexeme *tok, s64 ch) {
     return tok && (tok->tk_type == TK_PUNCT || tok->tk_type == TK_EOF) && tok->i64 == ch;
 }
@@ -2063,7 +2070,11 @@ static Lexeme *ppStringify(Vec *arg, Lexeme *site) {
 }
 
 /* `a ## b`: glue the spellings together and lex the result again. */
-static void ppPaste(Lexeme *a, Lexeme *b, Lexeme *site, Vec *out) {
+static int lexInHolyCFile(Lexer *l);
+
+/* `a ## b`, read as source of the kind being expanded: in C, a pasted
+ * `class` is a name */
+static void ppPaste(Lexer *l, Lexeme *a, Lexeme *b, Lexeme *site, Vec *out) {
     AoStr *buf = aoStrNew();
     ppTokText(buf, a);
     ppTokText(buf, b);
@@ -2072,7 +2083,8 @@ static void ppPaste(Lexeme *a, Lexeme *b, Lexeme *site, Vec *out) {
 
     Lexer tmp;
     memset(&tmp, 0, sizeof(tmp));
-    lexInit(&tmp, src, CCF_PRE_PROC);
+    lexInit(&tmp, src, CCF_PRE_PROC |
+            (lexInC(l) && !lexInHolyCFile(l) ? CCF_C_SOURCE : 0));
     Lexeme le;
     while (1) {
         memset(&le, 0, sizeof(le));
@@ -2203,7 +2215,7 @@ static void ppSubstitute(Lexer *l, Map *defs, PPMacro *m, Vec *args,
                 ppPushAll(out, rtoks, site);
                 continue;
             }
-            ppPaste(lhs, rtoks->entries[0], site, out);
+            ppPaste(l, lhs, rtoks->entries[0], site, out);
             for (u64 j = 1; j < rtoks->size; ++j) {
                 vecPush(out, ppCopyAt(rtoks->entries[j], site));
             }
@@ -2878,9 +2890,23 @@ static void ppLogLine(Lexer *l) {
     if (!l->pp_log || !l->cur_file || !l->line_start_ptr ||
         strcmp(l->cur_file->filename->data, l->pp_log_file)) return;
     AoStr *text = aoStrNew();
+    int in_comment = 0;
+    char quote = 0;
     for (char *p = l->line_start_ptr; *p; ++p) {
         if (*p == '\\' && p[1] == '\n') { aoStrCatLen(text, "\\\n", 2); p++; continue; }
-        if (*p == '\n') break;
+        if (*p == '\n' && !in_comment) break;
+        if (in_comment) {
+            if (*p == '*' && p[1] == '/') { aoStrCatLen(text, "*/", 2); p++; in_comment = 0; continue; }
+        } else if (quote) {
+            if (*p == '\\' && p[1]) { aoStrPutChar(text, *p++); }
+            else if (*p == quote) quote = 0;
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '/' && p[1] == '*') {
+            aoStrCatLen(text, "/*", 2); p++; in_comment = 1; continue;
+        } else if (*p == '/' && p[1] == '/') {
+            break;
+        }
         aoStrPutChar(text, *p);
     }
     vecPush(l->pp_log, text);

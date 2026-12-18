@@ -5,6 +5,6 @@
 #include "cctrl.h"
 
 /* C made HolyC: print the parsed C file `infile` as a HolyC program */
-AoStr *baptize(Cctrl *cc, const char *infile);
+AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile);
 
 #endif

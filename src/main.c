@@ -576,7 +576,7 @@ int main(int argc, char **argv) {
     }
 
     if (args.baptize) {
-        AoStr *holyc = baptize(cc, args.infile);
+        AoStr *holyc = baptize(cc, args.infile, args.output_filename);
         FILE *fp = stdout;
         if (args.output_filename && strcmp(args.output_filename, "-")) {
             fp = fopen(args.output_filename, "w");

@@ -292,7 +292,7 @@ static Ast *parseInitBody(Cctrl *cc, AstType *type, int braced, Ast *pending) {
 
             if (tokenPunctIs(tok, '.') && is_class) {
                 Lexeme *fname = cctrlTokenGet(cc);
-                if (!fname || fname->tk_type != TK_IDENT) {
+                if (!fname || !tokenIsFieldName(fname)) {
                     cctrlRaiseException(cc, "Expected a field name after `.`");
                 }
                 int idx = parseClassFieldIndex(type, fname->start, fname->len);
