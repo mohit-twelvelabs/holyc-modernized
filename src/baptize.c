@@ -102,8 +102,18 @@ static int bapIsReserved(const char *name) {
 }
 
 /* A C name as HolyC can write it: a reserved word gets a trailing `_` */
+/* A HolyC word used as a C name gets a `_`. So that no two names meet,
+ * a name that is such a word plus underscores gets one more: `reg` is
+ * `reg_`, `reg_` is `reg__` */
 static const char *bapId(const char *name) {
-    if (!name || !bapIsReserved(name)) return name;
+    if (!name) return name;
+    size_t len = strlen(name);
+    while (len && name[len - 1] == '_') len--;
+    if (!len || len > 16) return name;
+    char base[17];
+    memcpy(base, name, len);
+    base[len] = '\0';
+    if (!bapIsReserved(base)) return name;
     return mprintf("%s_", name);
 }
 static AoStr *bapTypeName(Bap *b, AstType *t);
@@ -1146,25 +1156,29 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
 
 /* ---------------- the file ---------------- */
 
-static AoStr *bapIncludes(const char *path) {
+static int bapIsInclude(AoStr *line) {
+    char *p = line->data;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p++ != '#') return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    return !strncmp(p, "include", 7);
+}
+
+/* The #include, #define and #undef lines the C file executed, up to
+ * its last #include: the defines can steer the headers
+ * (`#define X_IMPLEMENTATION`), the code itself is already expanded */
+static AoStr *bapIncludes(Cctrl *cc) {
     AoStr *out = aoStrNew();
-    FILE *fp = fopen(path, "r");
-    if (!fp) return out;
-    char line[4096];
-    while (fgets(line, sizeof(line), fp)) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p != '#') continue;
-        p++;
-        while (*p == ' ' || *p == '\t') p++;
-        if (!strncmp(p, "include", 7)) {
-            p += 7;
-            p += strspn(p, " \t");
-            aoStrCatPrintf(out, "#include %s", p);
-            if (out->data[out->len - 1] != '\n') aoStrPutChar(out, '\n');
-        }
+    Vec *log = cc->lexer_ ? cc->lexer_->pp_log : NULL;
+    if (!log) return out;
+    s64 last = -1;
+    for (u64 i = 0; i < log->size; ++i) {
+        if (bapIsInclude(log->entries[i])) last = (s64)i;
     }
-    fclose(fp);
+    for (s64 i = 0; i <= last; ++i) {
+        AoStr *line = log->entries[i];
+        aoStrCatPrintf(out, "%s\n", line->data);
+    }
     return out;
 }
 
@@ -1302,7 +1316,7 @@ AoStr *baptize(Cctrl *cc, const char *infile) {
 
     AoStr *out = aoStrNew();
     aoStrCatPrintf(out, "// Baptized from %s by `hcc -baptize`\n", infile);
-    AoStr *inc = bapIncludes(infile);
+    AoStr *inc = bapIncludes(cc);
     if (inc->len) aoStrCatPrintf(out, "%s\n", inc->data);
     if (b.fwd->len) aoStrCatPrintf(out, "%s\n", b.fwd->data);
     aoStrCatAoStr(out, b.defs);

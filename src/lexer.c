@@ -351,6 +351,8 @@ void lexInit(Lexer *l, char *source, int flags) {
      * back to loggerPanic. cctrlInitParse plugs the real Cctrl
      * in when this lexer is being driven by a real parse. */
     l->cc = NULL;
+    l->pp_log = NULL;
+    l->pp_log_file = NULL;
     if (macro_proccessor == NULL) {
         macro_proccessor = ccMacroProcessor(NULL);
     }
@@ -1634,7 +1636,7 @@ static int lexCore(Lexer *l, Lexeme *le) {
     return 0;
 }
 
-int lex(Lexer *l, Lexeme *le) {
+static int lexSource(Lexer *l, Lexeme *le) {
     le->pp_flags = 0;
     le->num_suffix = 0;
     int rc = lexCore(l, le);
@@ -2871,6 +2873,19 @@ static void ppMessage(Lexer *l, int is_error) {
     aoStrRelease(msg);
 }
 
+/* Record the directive line being executed, see Lexer.pp_log */
+static void ppLogLine(Lexer *l) {
+    if (!l->pp_log || !l->cur_file || !l->line_start_ptr ||
+        strcmp(l->cur_file->filename->data, l->pp_log_file)) return;
+    AoStr *text = aoStrNew();
+    for (char *p = l->line_start_ptr; *p; ++p) {
+        if (*p == '\\' && p[1] == '\n') { aoStrCatLen(text, "\\\n", 2); p++; continue; }
+        if (*p == '\n') break;
+        aoStrPutChar(text, *p);
+    }
+    vecPush(l->pp_log, text);
+}
+
 static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
     macro_proccessor->macro_defs = macro_defs;
     ppEnsureState(l);
@@ -2898,6 +2913,7 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                     return t;
 
                 case KW_PP_INCLUDE:
+                    ppLogLine(l);
                     lexInclude(l);
                     continue;
 
@@ -2906,10 +2922,12 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                     continue;
 
                 case KW_PP_DEFINE:
+                    ppLogLine(l);
                     lexDefine(macro_defs,l);
                     continue;
 
                 case KW_PP_UNDEF:
+                    ppLogLine(l);
                     lexUndef(macro_defs, l);
                     continue;
 
@@ -3202,16 +3220,22 @@ static int lexInHolyCFile(Lexer *l) {
             name->data[name->len - 1] == 'h');
 }
 
+/* A HolyC-only word read from C source is a name: `int class;`.
+ * Decided where the token is read, so a macro keeps the meaning of
+ * the file that defined it wherever it is expanded */
+int lex(Lexer *l, Lexeme *le) {
+    int ok = lexSource(l, le);
+    if (ok && lexIsHolyCOnlyWord(le) && lexInC(l) && !lexInHolyCFile(l)) {
+        le->tk_type = TK_IDENT;
+        le->i64 = 0;
+    }
+    return ok;
+}
+
 static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l) {
     while (1) {
         Lexeme *t = lexTokenExpanded(macro_defs, l);
         if (!t || (l->flags & CCF_ASM_BLOCK)) return t;
-
-        if (lexIsHolyCOnlyWord(t) && lexInC(l) && !lexInHolyCFile(l)) {
-            t->tk_type = TK_IDENT;
-            t->i64 = 0;
-            return t;
-        }
 
         if (ctIsDropped(t)) continue;
 

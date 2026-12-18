@@ -77,6 +77,10 @@ int compileToAst(Cctrl *cc, CliArgs *args, int lexer_flags) {
     lexSetBuiltinRoot(l,root_dir);
 
     lexPushFile(l,aoStrDupRaw(args->infile,strlen(args->infile)));
+    if (args->baptize) {
+        l->pp_log = vecNew(&vec_aostr_type);
+        l->pp_log_file = args->infile;
+    }
     /* library files */
     /* the structure is a so this will get popped first */
     lexPushFile(l,builtin_path);

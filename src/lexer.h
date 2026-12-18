@@ -275,6 +275,12 @@ typedef struct Lexer {
      * honour the recovery longjmp. NULL means fall back to
      * `loggerPanic` (standalone lexer / macro processor). */
     struct Cctrl *cc;
+    /* When pp_log is set: the raw text (AoStr *) of each #include,
+     * #define and #undef the file named pp_log_file executes, in order.
+     * Baptize copies them, so inactive #if branches drop out and a
+     * `#define X_IMPLEMENTATION` before its header survives */
+    struct Vec *pp_log;
+    char *pp_log_file;
 } Lexer;
 
 void lexemeMemoryInit(void);

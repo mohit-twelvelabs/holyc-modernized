@@ -281,7 +281,8 @@ with a raw string. See `./src/repl.c` for some built in functions.
   `argc`/`argv` one: the extra arguments are passed the platform C way and
   `<stdarg.h>` walks them. It works for definitions, prototypes and function
   pointer types, so `I32 (*pf)(U8 *fmt, extern "c" ...) = &printf;` calls
-  `printf` correctly.
+  `printf` correctly. This is implemented for arm64 macOS, where the two
+  conventions differ; on other targets it currently means HolyC's `...`.
 
 ## Experimental Transpiler
 A transpiler can be invoked using `hcc -transpile <file>.HC`, it is best effort 
@@ -293,9 +294,15 @@ and some if conditions will require brackets to work correctly
 compiles and runs with the same result. It prints the program hcc parsed,
 not the source text: C's integer conversions become explicit casts, and
 `struct`s and `union`s become `class`es and `union`s. Macros, comments,
-`enum` and `typedef` names do not survive (their values do), and
-`#include`d headers stay C, which HolyC can include. A construct it cannot
-express yet is an error naming the line, never silently wrong output.
+`enum` and `typedef` names do not survive (their values do).
+`#include`d headers stay C, which HolyC can include: the output keeps the
+`#include`s, `#define`s and `#undef`s the C file executed before its last
+`#include`, so only the active `#if` branch counts and a
+`#define X_IMPLEMENTATION` still reaches its header. A construct it cannot
+express yet is an error naming the line. `src/tests/baptize/run.sh` checks
+the output against the C compiler's on 240+ programs, cJSON, jsmn and
+tinyexpr included; outside those, compare a converted program's output
+with the original's before relying on it.
 
 ## Bugs
 Please open an issue on [github](https://github.com/Jamesbarford/holyc-lang/issues)
