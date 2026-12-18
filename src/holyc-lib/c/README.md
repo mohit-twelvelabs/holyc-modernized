@@ -11,6 +11,9 @@ compiler searches, so they can never shadow the system's own headers.
 What is not here, and why:
 
 - `setjmp.h`, `signal.h`: need compiler support hcc does not have yet.
-- `va_list` is hcc's own: a C variadic function compiled by hcc gets
-  its arguments the HolyC way (an `argv` array of 8-byte slots), so a
-  `va_list` cannot be handed to libc's `vprintf` family.
+- `va_list` is the platform's only on Apple AArch64, where a C
+  variadic function takes its arguments the C way and a `va_list` can
+  be handed to libc's `vprintf` family. On other targets a C variadic
+  function compiled by hcc still gets them the HolyC way (an `argv`
+  array of 8-byte slots), and `stdio.h` leaves the `v*printf` family
+  out.

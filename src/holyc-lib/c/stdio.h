@@ -37,6 +37,17 @@ int scanf(const char *fmt, ...);
 int sscanf(const char *s, const char *fmt, ...);
 int fscanf(FILE *f, const char *fmt, ...);
 
+#ifdef __HCC_C_VARARGS__
+#include <stdarg.h>
+int vprintf(const char *fmt, va_list ap);
+int vfprintf(FILE *f, const char *fmt, va_list ap);
+int vsprintf(char *buf, const char *fmt, va_list ap);
+int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
+int vscanf(const char *fmt, va_list ap);
+int vsscanf(const char *s, const char *fmt, va_list ap);
+int vfscanf(FILE *f, const char *fmt, va_list ap);
+#endif
+
 int putchar(int c);
 int puts(const char *s);
 int getchar(void);

@@ -108,6 +108,11 @@ Ast *parseFloatingCharConst(Cctrl *cc, Lexeme *tok) {
 }
 
 void parseTypeCheckClassFieldInitaliser(Cctrl *cc, AstType *cls_field_type, Ast *init) {
+    if (init->kind == AST_STRING && astTypeIsArray(cls_field_type) &&
+        cls_field_type->ptr && cls_field_type->ptr->size == 1) {
+        /* `char s[16]` from "hello": the bytes are copied in */
+        return;
+    }
     if (!astTypeCheck(cls_field_type, init, AST_BIN_OP_ASSIGN)) {
         char *cls_field_str = astTypeToColorString(cls_field_type);
         char *init_field = astTypeToColorString(init->type);
@@ -2891,7 +2896,8 @@ Ast *parseFunctionOrDef(Cctrl *cc, AstType *rettype, char *fname, int len, int i
             /* Already bound to libc, e.g. by tos.HH: keep that binding */
             return known;
         }
-        if ((cc->flags & CCTRL_C_SOURCE) && has_var_args && !known) {
+        if ((cc->flags & CCTRL_C_SOURCE) && has_var_args && !known &&
+            !cctrlCVariadicABI(cc)) {
             /* C: `int printf(const char *, ...);` names a libc function
              * and its calls need the C variadic ABI, not HolyC's */
             Ast *fn = astFunction(type,fname,len,params,NULL,NULL,0);
@@ -3413,6 +3419,10 @@ declarator:
         if (name->tk_type == TK_KEYWORD) {
             switch (name->i64) {
                 case KW_CLASS:
+                    if (type == NULL) {
+                        cctrlRaiseException(cc,"Unexpected %s",
+                                lexemeToString(name));
+                    }
                     if (!astIsIntType(type)) {
                         cctrlRaiseException(cc,"Can only make intrinsic types from integer types, got %s",
                                 astTypeToString(type));

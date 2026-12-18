@@ -69,12 +69,28 @@ AstType *parsePointerType(Cctrl *cc, AstType *type) {
     return type;
 }
 
+/* The `(params)` of a function pointer type. Its parameter names
+ * (and a `...`'s argc/argv) belong to no scope the caller can see, and
+ * at file scope there is no scope at all, so they get one of their own */
+static AstType *parseFunctionPointerParams(Cctrl *cc, AstType *rettype) {
+    int has_var_args = 0;
+    Map *saved_env = cc->localenv;
+    List *saved_locals = cc->tmp_locals;
+    cc->localenv = cctrlCreateAstMap(cc);
+    cc->tmp_locals = NULL;
+    Vec *params = parseParams(cc,')',&has_var_args,0);
+    cc->localenv = saved_env;
+    cc->tmp_locals = saved_locals;
+    AstType *type = astMakeFunctionType(rettype, params);
+    type->has_var_args = has_var_args;
+    return type;
+}
+
 AstType *parseFunctionPointerType(Cctrl *cc,
                                   char **fnptr_name,
                                   int *fnptr_name_len,
                                   AstType *rettype)
 {
-    int has_var_args;
     Lexeme *fname;
     cctrlTokenExpect(cc,'*');
     fname = cctrlTokenGet(cc);
@@ -87,8 +103,7 @@ AstType *parseFunctionPointerType(Cctrl *cc,
         *fnptr_name_len = (int)strlen(anon);
         cctrlTokenExpect(cc,')');
         cctrlTokenExpect(cc,'(');
-        Vec *params = parseParams(cc,')',&has_var_args,0);
-        return astMakeFunctionType(rettype, params);
+        return parseFunctionPointerParams(cc, rettype);
     }
     if (fname->tk_type != TK_IDENT) {
         cctrlRaiseException(cc,"Expected function pointer name got: %s",
@@ -98,8 +113,7 @@ AstType *parseFunctionPointerType(Cctrl *cc,
     *fnptr_name_len = fname->len;
     cctrlTokenExpect(cc,')');
     cctrlTokenExpect(cc,'(');
-    Vec *params = parseParams(cc,')',&has_var_args,0);
-    return astMakeFunctionType(rettype, params);
+    return parseFunctionPointerParams(cc, rettype);
 }
 
 Ast *parseFunctionPointer(Cctrl *cc, AstType *rettype) {
@@ -150,6 +164,19 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
         pname = cctrlTokenPeek(cc);
 
         /* VarArgs */
+        if (tokenPunctIs(pname, TK_ELLIPSIS) && cctrlCVariadicABI(cc)) {
+            /* C's `...`: the callee gets no argc/argv - <stdarg.h>
+             * walks the arguments from __builtin_va_region() - and
+             * callers pass them the platform C way */
+            cctrlTokenGet(cc);
+            var = astVarArgs();
+            var->argc = NULL;
+            var->argv = NULL;
+            vecPush(params, var);
+            *has_var_args = 1;
+            cctrlTokenExpect(cc,terminator);
+            return params;
+        }
         if (tokenPunctIs(pname, TK_ELLIPSIS)) {
             cctrlTokenGet(cc);
             var = astVarArgs();
@@ -894,7 +921,7 @@ Vec *parseArgv(Cctrl *cc, Ast *decl, s64 terminator, char *fname, int len) {
         }
 
         if (param != NULL && param->kind == AST_VAR_ARGS) {
-            if (decl && decl->kind == AST_EXTERN_FUNC) {
+            if ((decl && decl->kind == AST_EXTERN_FUNC) || !param->argc) {
                 vecPush(argv_vec,ast);
             } else {
                 /* Will merge this to the end of the arguments list */
@@ -1079,9 +1106,7 @@ static void parsePrintfFormatCheck(Cctrl *cc,
      * we subtract one extra slot in that case to land on the
      * caller-visible count. */
     int supplied = (int)argv->size - fmt_arg_idx - 1;
-    int holyc_vararg = maybe_fn && maybe_fn->type &&
-                       maybe_fn->type->has_var_args &&
-                       maybe_fn->kind != AST_EXTERN_FUNC;
+    int holyc_vararg = astUsesHolyCVarargs(maybe_fn);
     if (holyc_vararg && supplied > 0) supplied -= 1;
     if (supplied == expected)
         return;

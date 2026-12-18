@@ -94,6 +94,11 @@ Map *cctrlCreateLexemeMap(void) {
  * parser closes a scope by rewinding `cc->localenv` to `->parent` (or
  * by NULLing it at the end of a function), which drops the only
  * pointer to the child. See `Cctrl.scope_maps`. */
+int cctrlCVariadicABI(Cctrl *cc) {
+    return (cc->flags & CCTRL_C_SOURCE) &&
+           cc->target == TARGET_AARCH64_APPLE_DARWIN;
+}
+
 Map *cctrlCreateAstMap(Cctrl *cc) {
     Map *scope = mapNewWithParent(cc->localenv, 32, &map_ast_type);
     if (cc->scope_maps) vecPush(cc->scope_maps, scope);
@@ -336,6 +341,7 @@ Cctrl *cctrlNew(enum CliTarget target) {
     cc->extern_globals = setNew(32, &set_cstring_type);
     cc->c_vararg_calls = mapNew(32, &map_cstring_opaque_type);
     cc->tag_shadows = listNew();
+    cc->tag_depth = 0;
     /* These are temoraries that the parser will allocate and 
      * NULL out between parses of classes and functions */
     cc->localenv = NULL;
@@ -458,6 +464,7 @@ void cctrlRelease(Cctrl *cc) {
     if (cc->libc_functions) setRelease(cc->libc_functions);
     if (cc->extern_globals) setRelease(cc->extern_globals);
     if (cc->c_vararg_calls) mapRelease(cc->c_vararg_calls);
+    if (cc->tag_shadows) listRelease(cc->tag_shadows, free);
 
     if (cc->asm_blocks)        listRelease(cc->asm_blocks, NULL);
     if (cc->ast_list)          listRelease(cc->ast_list, NULL);

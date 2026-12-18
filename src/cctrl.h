@@ -263,6 +263,13 @@ typedef struct Cctrl {
     List *tag_shadows;
 } Cctrl;
 
+/* Does `...` in this compilation mean C's variadic ABI (arguments passed
+ * the platform way, read through <stdarg.h>) rather than HolyC's
+ * argc/argv? Only for C sources, and only where <stdarg.h> can walk the
+ * arguments as a plain pointer: Apple AArch64 passes them all on the
+ * stack in 8 byte slots. */
+int cctrlCVariadicABI(Cctrl *cc);
+
 /* Instantiate a new compiler control struct */
 Cctrl *cctrlNew(enum CliTarget target);
 /* Free a Cctrl and the containers it owns. For a caller that discards

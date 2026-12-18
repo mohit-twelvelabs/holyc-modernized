@@ -439,6 +439,10 @@ int main(int argc, char **argv) {
             cctrlAddIntDefine(cc, "__STDC__", 1);
             cctrlAddIntDefine(cc, "__STDC_VERSION__", 201112L);
             cctrlAddIntDefine(cc, "__STDC_HOSTED__", 1);
+            if (cctrlCVariadicABI(cc)) {
+                /* <stdarg.h>: `...` is C's, walked from va_region */
+                cctrlAddIntDefine(cc, "__HCC_C_VARARGS__", 1);
+            }
         }
     }
     irInlineSetEnabled(!args.no_inline && (cc->flags & CCTRL_OPTIMISE));

@@ -1575,6 +1575,51 @@ static int irInitCoversType(AstType *ty, Ast *init) {
  * lays each scalar at the next 8-byte slot regardless of the field's
  * actual width, and struct alignment makes it work). Returns the next
  * free byte offset. */
+/* A string literal stored INTO a char array slot - `U8 s[][8] = {"ab"}`,
+ * `struct { char s[16]; } t = {"hello"}`: copy the bytes, zero-padded to
+ * the slot, rather than storing the literal's address.
+ *
+ * Pack the string bytes (zero-padded past the null terminator) into the
+ * widest power-of-two immediates that fit and emit them as inline
+ * GEP+STOREs. Clang produces the same shape via a `__const` blob; for
+ * small fixed slots, materialising the bytes as movabsq immediates is
+ * just as compact and avoids a runtime memcpy. */
+static void irStoreStringInSlot(IrCtx *ctx, IrValue *base, int offset_bytes,
+                                int slot_size, Ast *item)
+{
+    /* The escapes are still text in sval: pack the real bytes */
+    char *str_data = NULL;
+    int str_len = 0;
+    if (item->sval) {
+        str_data = malloc(item->sval->len + 1);
+        str_len = astStringDecode(item->sval->data,
+                                  (int)item->sval->len, str_data);
+    }
+    int pos = 0;
+    while (pos < slot_size) {
+        int remaining = slot_size - pos;
+        int chunk;
+        IrValueType chunk_ty;
+        if      (remaining >= 8) { chunk = 8; chunk_ty = IR_TYPE_I64; }
+        else if (remaining >= 4) { chunk = 4; chunk_ty = IR_TYPE_I32; }
+        else if (remaining >= 2) { chunk = 2; chunk_ty = IR_TYPE_I16; }
+        else                     { chunk = 1; chunk_ty = IR_TYPE_I8;  }
+        u64 packed = 0;
+        for (int i = 0; i < chunk; i++) {
+            int idx = pos + i;
+            u8 b = (idx < str_len) ? (u8)str_data[idx] : 0;
+            packed |= (u64)b << (i * 8);
+        }
+        IrValue *field = irTmp(IR_TYPE_PTR, 8);
+        IrValue *off = irConstInt(IR_TYPE_I64, offset_bytes + pos);
+        irBlockAddInstr(ctx, irInstrNew(IR_GEP, field, base, off));
+        IrValue *val = irConstInt(chunk_ty, (s64)packed);
+        irBlockAddInstr(ctx, irInstrNew(IR_STORE, field, val, NULL));
+        pos += chunk;
+    }
+    free(str_data);
+}
+
 static int irLowerArrayInitWalk(IrCtx *ctx,
                                 IrValue *base,
                                 int offset_bytes,
@@ -1605,6 +1650,8 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
             }
             if (item->kind == AST_ARRAY_INIT) {
                 irLowerArrayInitWalk(ctx, base, foff, fld, item);
+            } else if (item->kind == AST_STRING && astTypeIsArray(fld)) {
+                irStoreStringInSlot(ctx, base, foff, fld->size, item);
             } else if (irIsByValAggregate(fld)) {
                 /* A whole struct as one element - `N n = { p, 77 }` or
                  * `(N){ (P){9,8}, 77 }`. It needs a COPY; storing it as
@@ -1667,53 +1714,13 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
             continue;
         }
 
-        /* String literal targeting an inline array slot; for example
-         * `U8 s[][N] = {"hello", ...}`: copy the bytes into the
-         * slot rather than the literal's address. Slots typed as
-         * `U8*` still take the pointer via the regular path.
-         *
-         * Pack the string bytes (zero-padded past the null
-         * terminator) into the widest power-of-two immediates that
-         * fit and emit them as inline GEP+STOREs. Clang produces
-         * the same shape via a `__const` blob; for small fixed
-         * slots, materialising the bytes as movabsq immediates is
-         * just as compact and avoids a runtime memcpy. */
+        /* String literal targeting an inline array slot: copy its bytes */
         if (item->kind == AST_STRING &&
             parent_is_array &&
             astTypeIsArray(elem_ty))
         {
             int slot_size = elem_ty->size;
-            /* The escapes are still text in sval: pack the real bytes */
-            char *str_data = NULL;
-            int str_len = 0;
-            if (item->sval) {
-                str_data = malloc(item->sval->len + 1);
-                str_len = astStringDecode(item->sval->data,
-                                          (int)item->sval->len, str_data);
-            }
-            int pos = 0;
-            while (pos < slot_size) {
-                int remaining = slot_size - pos;
-                int chunk;
-                IrValueType chunk_ty;
-                if      (remaining >= 8) { chunk = 8; chunk_ty = IR_TYPE_I64; }
-                else if (remaining >= 4) { chunk = 4; chunk_ty = IR_TYPE_I32; }
-                else if (remaining >= 2) { chunk = 2; chunk_ty = IR_TYPE_I16; }
-                else                     { chunk = 1; chunk_ty = IR_TYPE_I8;  }
-                u64 packed = 0;
-                for (int i = 0; i < chunk; i++) {
-                    int idx = pos + i;
-                    u8 b = (idx < str_len) ? (u8)str_data[idx] : 0;
-                    packed |= (u64)b << (i * 8);
-                }
-                IrValue *field = irTmp(IR_TYPE_PTR, 8);
-                IrValue *off = irConstInt(IR_TYPE_I64, offset_bytes + pos);
-                irBlockAddInstr(ctx, irInstrNew(IR_GEP, field, base, off));
-                IrValue *val = irConstInt(chunk_ty, (s64)packed);
-                irBlockAddInstr(ctx, irInstrNew(IR_STORE, field, val, NULL));
-                pos += chunk;
-            }
-            free(str_data);
+            irStoreStringInSlot(ctx, base, offset_bytes, slot_size, item);
             offset_bytes += slot_size;
             continue;
         }
