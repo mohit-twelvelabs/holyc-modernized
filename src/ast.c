@@ -2073,6 +2073,11 @@ void _astToString(AoStr *str, Ast *ast, int depth) {
             }
             break;
 
+        case AST_COMPOUND_LIT:
+            aoStrCatPrintf(str, "<compound_literal>\n");
+            _astToString(str,ast->declinit,depth+1);
+            break;
+
         case AST_TERNARY:
             aoStrCatPrintf(str, "<ternary>\n");
             _astToString(str,ast->cond,depth+1);
@@ -2391,6 +2396,7 @@ char *astKindToString(AstKind kind) {
         case AST_ARRAY_INIT:    return "AST_ARRAY_INIT";
         case AST_IF:            return "AST_IF";
         case AST_TERNARY:       return "AST_TERNARY";
+        case AST_COMPOUND_LIT:  return "AST_COMPOUND_LIT";
         case AST_FOR:           return "AST_FOR";
         case AST_RETURN:        return "AST_RETURN";
         case AST_WHILE:         return "AST_WHILE";
@@ -2707,6 +2713,12 @@ static void _astLValueToString(AoStr *str, Ast *ast, u64 lexeme_flags) {
             break;
         }
 
+        case AST_COMPOUND_LIT: {
+            char *t = astTypeToString(ast->type);
+            aoStrCatPrintf(str, "(%s){...}", t);
+            break;
+        }
+
         case AST_TERNARY: {
             _astLValueToString(str, ast->cond, lexeme_flags);
             aoStrCatPrintf(str, " ? ");
@@ -2832,6 +2844,7 @@ const char *astKindToHumanReadable(Ast *ast) {
         case AST_ARRAY_INIT: return "array initialization";
         case AST_IF: return "if statement";
         case AST_TERNARY: return "conditional expression";
+        case AST_COMPOUND_LIT: return "compound literal";
         case AST_FOR: return "for loop";
         case AST_RETURN: return "return statement";
         case AST_TRY: return "try/catch statement";
@@ -2938,20 +2951,62 @@ AoStr *astClassToAoStr(AstType *cls) {
 AstInitSlot *astAggregateInitOrder(AstType *type, List *init_list,
                                    u64 *n_out)
 {
-    (void)type;
     u64 n = 0;
     if (init_list) {
         for (List *it = init_list->next; it != init_list; it = it->next) n++;
     }
     AstInitSlot *slots = (AstInitSlot *)malloc(sizeof(AstInitSlot) * (n ? n : 1));
-    u64 i = 0;
+    int is_class = type && !type->is_intrinsic &&
+                   (type->kind == AST_TYPE_CLASS || type->kind == AST_TYPE_UNION);
+    int is_array = type && type->kind == AST_TYPE_ARRAY && type->ptr;
+    int placed = is_class || is_array;
+    u64 i = 0, k = 0;
     if (init_list) {
-        for (List *it = init_list->next; it != init_list; it = it->next) {
-            slots[i].value = (Ast *)it->value;
-            slots[i].offset = -1;
-            slots[i].index = i;
-            i++;
+        for (List *it = init_list->next; it != init_list; it = it->next, ++i) {
+            Ast *value = (Ast *)it->value;
+            AstType *ft = astAggregateFieldType(type, i);
+            /* A nested `{...}` learns its type here, so it can pad
+             * itself out to its full width */
+            if (value && value->kind == AST_ARRAY_INIT && !value->type && ft) {
+                value->type = ft;
+            }
+            if (value && (value->flags & AST_FLAG_INIT_GAP)) continue;
+            int off = -1;
+            if (is_class) off = ft ? ft->offset : -1;
+            else if (is_array) off = (int)(i * (u64)type->ptr->size);
+            if (placed && off < 0) placed = 0;
+            slots[k].value = value;
+            slots[k].offset = off;
+            slots[k].index = i;
+            k++;
         }
+    }
+    n = k;
+
+    if (placed) {
+        /* Stable insertion sort by offset: already in order for arrays
+         * and plain classes, so this is linear in the common case. */
+        for (u64 a = 1; a < n; ++a) {
+            AstInitSlot cur = slots[a];
+            u64 b = a;
+            while (b > 0 && slots[b-1].offset > cur.offset) {
+                slots[b] = slots[b-1];
+                b--;
+            }
+            slots[b] = cur;
+        }
+        /* One per offset; the later one in the list wins */
+        u64 w = 0;
+        for (u64 r = 0; r < n; ++r) {
+            if (w > 0 && slots[w-1].offset == slots[r].offset) {
+                if (slots[r].index > slots[w-1].index) slots[w-1] = slots[r];
+                continue;
+            }
+            slots[w++] = slots[r];
+        }
+        n = w;
+    } else {
+        for (u64 r = 0; r < n; ++r) slots[r].offset = -1;
     }
     *n_out = n;
     return slots;

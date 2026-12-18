@@ -382,11 +382,45 @@ static AstType *parseEnum(Cctrl *cc) {
     return cctrlGetKeyWord(cc, "I32", 3);
 }
 
-/* `(T){ ... }` */
+/* `(T){ ... }`: an unnamed local initialised in place */
 Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
-    (void)type;
-    cctrlRaiseException(cc, "Compound literals are not supported yet");
-    return NULL;
+    static int literal_id = 0;
+    char name[32];
+    Ast *init;
+
+    if (!cc->tmp_locals || !cc->tmp_func) {
+        cctrlRaiseException(cc,
+                "Compound literals can only be used inside a function");
+    }
+    int len = snprintf(name, sizeof(name), "__literal%d", literal_id++);
+
+    int is_aggregate = type->kind == AST_TYPE_ARRAY ||
+        ((type->kind == AST_TYPE_CLASS || type->kind == AST_TYPE_UNION) &&
+         !type->is_intrinsic);
+    if (is_aggregate) {
+        init = parseDeclArrayInitInt(cc, type);
+        if (type->kind == AST_TYPE_ARRAY && type->len == -1) {
+            int n = init->kind == AST_STRING ? (int)init->sval->len + 1
+                                             : (int)listCount(init->arrayinit);
+            type->len = n;
+            type->size = n * type->ptr->size;
+        }
+    } else {
+        cctrlTokenExpect(cc, '{');
+        init = parseExpr(cc, 16);
+        if (tokenPunctIs(cctrlTokenPeek(cc), ',')) cctrlTokenGet(cc);
+        cctrlTokenExpect(cc, '}');
+    }
+
+    Ast *var = astLVar(type, name, len);
+    listAppend(cc->tmp_locals, var);
+
+    Ast *ast = astNew();
+    ast->kind = AST_COMPOUND_LIT;
+    ast->type = type;
+    ast->declvar = var;
+    ast->declinit = init;
+    return ast;
 }
 
 /* A type name as written in a cast or sizeof: `T`, `T *`, `T [4]`,

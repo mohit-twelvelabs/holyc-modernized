@@ -22,4 +22,5 @@ AstType *parseClassDef(Cctrl *cc, int is_intrinsic);
 AstType *parseUnionDef(Cctrl *cc);
 void parseTypedef(Cctrl *cc);
 void parseStaticAssert(Cctrl *cc);
+Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type);
 #endif // !PARSER_H

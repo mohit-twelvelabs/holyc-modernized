@@ -142,6 +142,7 @@ typedef enum AstKind {
     AST_TRY           = 298,  /* try { ... } catch <stmt> */
     AST_THROW         = 299,  /* throw(u64_value); */
     AST_TERNARY       = 300,  /* cond ? then : els */
+    AST_COMPOUND_LIT  = 301,  /* (T){ ... }: declvar initialised by declinit */
 } AstKind;
 
 /* @Cleanup
@@ -202,6 +203,11 @@ typedef struct AstType {
 /* A `static` function: internal linkage, so the object writers emit a
  * local symbol for it. The HolyC parser does not set this yet. */
 #define AST_FLAG_STATIC_FN (1<<3)
+/* A zero the parser put in an initialiser list to fill a gap a C99
+ * designator left (`{ .c = 1 }` -> `{ 0, 0, 1 }`). Emitters skip it:
+ * the storage is zero already, and at a shared offset (a union) it must
+ * not overwrite the member that WAS named. */
+#define AST_FLAG_INIT_GAP (1<<4)
 
 
 /* AST_LVAR.pinned_kind values. */
@@ -486,6 +492,7 @@ Ast *astCharType(s64 ch);
 Ast *astString(char *str, int len, s64 real_len);
 
 /* Declarations */
+Ast *astNew(void);
 Ast *astDecl(Ast *var, Ast *init);
 
 /* Symbol operators i.e: +-*&^><*/
@@ -585,11 +592,12 @@ AstType *astClassFieldAt(AstType *cls, int idx);
 /* ---- aggregate initialiser helpers, shared by the data emitters ----
  *
  * One entry per initialiser element, in the order the bytes are laid
- * down. `offset` is the byte offset within the aggregate, or -1 for
- * "directly after the previous element" - HolyC has no designated
- * initialisers, so today every slot is -1 and the order is the list
- * order; the shape exists so a writer that CAN place at an offset
- * (the object writer's byte image) needs no second walk. */
+ * down. `offset` is the byte offset within the aggregate (the field's
+ * offset in a class/union, `i * element size` in an array), or -1 when
+ * the type is unknown and the item goes directly after the previous
+ * one. Slots come back in offset order, one per offset, with gap
+ * fillers (AST_FLAG_INIT_GAP) dropped and the LAST named item winning
+ * at a shared offset, as C99 says for designators. */
 typedef struct AstInitSlot {
     Ast *value;
     int offset;

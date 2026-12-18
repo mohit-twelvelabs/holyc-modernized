@@ -154,6 +154,44 @@ static Ast *parseFoldInitElement(Ast *init, AstType *dst) {
     return init;
 }
 
+/* Position of the field called `name` in declaration order, or -1 */
+static int parseClassFieldIndex(AstType *cls, char *name, int len) {
+    if (!cls || !cls->fields || !cls->fields->indexes) return -1;
+    Map *fields = cls->fields;
+    int seen = 0;
+    for (u64 i = 0; i < fields->indexes->size; ++i) {
+        u64 fi = (u64)(uintptr_t)fields->indexes->entries[i];
+        MapNode *node = &fields->entries[fi];
+        if (!node->value) continue;
+        char *key = (char *)node->key;
+        if (key && (int)strlen(key) == len && !memcmp(key, name, len)) {
+            return seen;
+        }
+        seen++;
+    }
+    return -1;
+}
+
+static int parseIsAggregate(AstType *t) {
+    return t && (t->kind == AST_TYPE_ARRAY ||
+                 ((t->kind == AST_TYPE_CLASS || t->kind == AST_TYPE_UNION) &&
+                  !t->is_intrinsic));
+}
+
+/* What an element nobody initialised holds: zero */
+static Ast *parseZeroInit(AstType *t) {
+    Ast *zero;
+    if (parseIsAggregate(t)) zero = astArrayInit(listNew());
+    else if (t && t->kind == AST_TYPE_FLOAT) zero = parseFoldInitElement(astF64Type(0), t);
+    else if (t && astIsIntType(t)) zero = parseFoldInitElement(astI64Type(0), t);
+    else zero = astI64Type(0);
+    zero->flags |= AST_FLAG_INIT_GAP;
+    return zero;
+}
+
+/* `{ a, b, ... }` for an array or class, including C99 designators:
+ * `{ .y = 2, .x = 1 }`, `{ [4] = 1, [0] = 2 }`, and positional values
+ * after a designator carrying on from it. Gaps are zero. */
 Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
     Lexeme *tok = cctrlTokenGet(cc);
     List *initlist;
@@ -168,71 +206,113 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
                 (char)tok->i64);
     }
 
-    initlist = listNew();
-    u64 i = 0;
-    Map *cls_fields = NULL;
-    if (type->kind == AST_TYPE_CLASS) {
-        cls_fields = type->fields;
-    }
+    int is_class = (type->kind == AST_TYPE_CLASS || type->kind == AST_TYPE_UNION)
+                   && !type->is_intrinsic;
+    int nfields = is_class && type->fields && type->fields->indexes
+                  ? (int)type->fields->indexes->size : 0;
+    Vec *slots = vecNew(&vec_long_type);
+    s64 cur = 0;
 
     while (1) {
         tok = cctrlTokenGet(cc);
         if (tokenPunctIs(tok, '}')) {
             break;
         }
-        /* C99 designated initialisers (`.field = value`) are not part of
-         * HolyC; reject them with a clear message instead of feeding the
-         * leading `.` into parseExpr (which crashes on the dangling
-         * member access). */
-        if (tokenPunctIs(tok, '.')) {
-            cctrlRaiseException(cc,
-                "Designated initialisers ('.field = value') are not "
-                "supported; use a positional initialiser list");
-        }
-        cctrlTokenRewind(cc);
-        if (tokenPunctIs(tok,'{')) {
-            init = parseDeclArrayInitInt(cc,type->ptr);
-            tok = cctrlTokenGet(cc);
-            listAppend(initlist,init);
-            if (tokenPunctIs(tok,'}')) {
-                init = astArrayInit(initlist);
-                return init;
+
+        if (tokenPunctIs(tok, '.') && is_class) {
+            Lexeme *fname = cctrlTokenGet(cc);
+            if (!fname || fname->tk_type != TK_IDENT) {
+                cctrlRaiseException(cc, "Expected a field name after `.`");
             }
-            continue;
+            int idx = parseClassFieldIndex(type, fname->start, fname->len);
+            if (idx < 0) {
+                cctrlRaiseException(cc, "`%s` has no field called `%.*s`",
+                        astTypeToString(type), fname->len, fname->start);
+            }
+            if (!tokenPunctIs(cctrlTokenPeek(cc), '=')) {
+                cctrlRaiseException(cc,
+                        "Nested designators (`.a.b = x`) are not supported; "
+                        "write `.a = { .b = x }`");
+            }
+            cctrlTokenExpect(cc, '=');
+            cur = idx;
+        } else if (tokenPunctIs(tok, '[') && type->kind == AST_TYPE_ARRAY) {
+            int ok = 1;
+            Ast *index = parseExpr(cc, 16);
+            s64 idx = index ? evalIntConstExprOrErr(index, &ok) : -1;
+            if (!ok || idx < 0) {
+                cctrlRaiseException(cc, "Array designator must be a constant >= 0");
+            }
+            cctrlTokenExpect(cc, ']');
+            cctrlTokenExpect(cc, '=');
+            cur = idx;
+        } else {
+            cctrlTokenRewind(cc);
+        }
+
+        AstType *slot_type;
+        if (is_class) {
+            if (cur >= nfields) {
+                cctrlRaiseException(cc,
+                        "More initialisers than class fields for class: %s",
+                        astTypeToString(type));
+            }
+            slot_type = astClassFieldAt(type, (int)cur);
+        } else {
+            slot_type = type->ptr;
+        }
+
+        if (tokenPunctIs(cctrlTokenPeek(cc), '{')) {
+            init = parseDeclArrayInitInt(cc, slot_type ? slot_type : type->ptr);
         } else {
             init = parseExpr(cc,16);
             if (init == NULL) {
                 cctrlRaiseExceptionFromTo(cc,NULL,'{','}',"Array initaliser encountered an unexpected token");
-            } else if (type->ptr) {
-              if ((astGetResultType(AST_BIN_OP_ASSIGN, init->type, type->ptr)) == NULL) {
-                  cctrlRaiseException(cc,"Incompatiable types: %s %s",
-                          astTypeToString(init->type),
-                          astTypeToString(type->ptr));
-              }
-              init = parseFoldInitElement(init, type->ptr);
-            } else if (type->kind == AST_TYPE_CLASS) {
-                if (i >= cls_fields->indexes->size) {
-                    cctrlRaiseException(cc, 
-                            "More initialisers than class fields for class: %s",
-                            astTypeToString(type));
+            } else if (!is_class && type->ptr) {
+                /* `char buf[8] = { "hi" }` */
+                if (init->kind != AST_STRING &&
+                    (astGetResultType(AST_BIN_OP_ASSIGN, init->type, type->ptr)) == NULL) {
+                    cctrlRaiseException(cc,"Incompatiable types: %s %s",
+                            astTypeToString(init->type),
+                            astTypeToString(type->ptr));
                 }
-
-                u64 cls_field_idx = (unsigned long)cls_fields->indexes->entries[i];
-                MapNode *entry = &cls_fields->entries[cls_field_idx];
-                AstType *cls_field_type = entry->value;
-                parseTypeCheckClassFieldInitaliser(cc,cls_field_type,init);
-                init = parseFoldInitElement(init, cls_field_type);
-                i++;
+                init = parseFoldInitElement(init, type->ptr);
+            } else if (is_class && slot_type) {
+                parseTypeCheckClassFieldInitaliser(cc,slot_type,init);
+                init = parseFoldInitElement(init, slot_type);
             }
         }
-        listAppend(initlist,init);
+
+        while ((s64)slots->size <= cur) vecPush(slots, NULL);
+        if (type->kind == AST_TYPE_UNION) {
+            /* A union holds one member: the last one named wins */
+            for (u64 k = 0; k < slots->size; ++k) slots->entries[k] = NULL;
+        }
+        slots->entries[cur] = init;
+        cur++;
 
         tok = cctrlTokenGet(cc);
+        if (tokenPunctIs(tok, '}')) break;
         if (!tokenPunctIs(tok, ',')) {
-            cctrlTokenRewind(cc);
+            cctrlRaiseException(cc, "Expected `,` or `}` in initialiser got `%.*s`",
+                    tok ? tok->len : 0, tok ? tok->start : "");
         }
     }
-    return astArrayInit(initlist);
+
+    initlist = listNew();
+    for (u64 i = 0; i < slots->size; ++i) {
+        Ast *item = slots->entries[i];
+        if (!item) {
+            AstType *t = is_class ? astClassFieldAt(type, (int)i) : type->ptr;
+            item = parseZeroInit(t);
+        }
+        listAppend(initlist, item);
+    }
+    vecRelease(slots);
+    Ast *result = astArrayInit(initlist);
+    /* Emitters place each item at its field's offset from this */
+    result->type = type;
+    return result;
 }
 
 void parseFlattenAnnonymous(AstType *anon,
@@ -716,15 +796,17 @@ Ast *parseVariableAssignment(Cctrl *cc, Ast *var, s64 terminator_flags) {
         if (var->type->len == -1) {
             var->type->len = len;
             var->type->size = len * var->type->ptr->size;
-        } else if (var->type->len != len) {
+        } else if (len > var->type->len) {
+            /* Fewer is fine - C zero-fills the rest - more is not */
             cctrlRaiseExceptionFromTo(cc, NULL, '{', '}',
-                                     "Invalid array initializer: expected %d items but got %d",
+                                     "Invalid array initializer: expected at most %d items but got %d",
                                       var->type->len, len);
         }
         Lexeme *tok = cctrlTokenGet(cc);
         assertTokenIsTerminator(cc,tok,terminator_flags);
         return astDecl(var,init);
-    } else if (var->type->kind == AST_TYPE_CLASS && 
+    } else if ((var->type->kind == AST_TYPE_CLASS ||
+                var->type->kind == AST_TYPE_UNION) &&
                !var->type->is_intrinsic && tokenPunctIs(peek,'{')) {
         init = parseDeclArrayInitInt(cc,var->type);
         Lexeme *tok = cctrlTokenGet(cc);
@@ -3030,7 +3112,8 @@ declarator:
          * below parses the RHS with parseExpr, which can't handle `{`.
          * (peek(1) is the token after `=`, i.e. the `{`.) */
         if (tokenPunctIs(tok,'=') &&
-            type->kind == AST_TYPE_CLASS && !type->is_intrinsic &&
+            (type->kind == AST_TYPE_CLASS || type->kind == AST_TYPE_UNION) &&
+            !type->is_intrinsic &&
             tokenPunctIs(cctrlTokenPeekBy(cc,1),'{'))
         {
             variable = astGVar(type,name->start,name->len,is_static);

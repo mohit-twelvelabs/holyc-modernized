@@ -26,6 +26,7 @@ typedef struct IrAssignTarget {
 
 /* Forward declarations */
 static IrAssignTarget irLowerAssignTarget(IrCtx *ctx, Ast *lhs);
+static void irLowerCompoundLiteralInit(IrCtx *ctx, Ast *lit);
 static IrValue *irLowerAssign(IrCtx *ctx, Ast *ast);
 static IrValue *irFieldLoad(IrCtx *ctx, Ast *ast, IrValue *load_dst,
                             IrValue *addr, int indirect);
@@ -1288,6 +1289,12 @@ static IrAssignTarget irLowerAssignTarget(IrCtx *ctx, Ast *lhs) {
 
     lhs = irUnwrapDefaultParam(lhs);
 
+    /* `(T){...}`: initialise the unnamed local, then it is the target */
+    if (lhs->kind == AST_COMPOUND_LIT) {
+        irLowerCompoundLiteralInit(ctx, lhs);
+        lhs = lhs->declvar;
+    }
+
     if (lhs->kind == AST_LVAR) {
         IrValue *local = irFnGetVar(ctx->cur_func, lhs->lvar_id);
         if (!local) loggerPanic("irLowerAssign: unknown local %s\n",
@@ -1314,6 +1321,11 @@ static IrAssignTarget irLowerAssignTarget(IrCtx *ctx, Ast *lhs) {
         /* Nested ref `a.b.c` / `p->b.c`: collapse to a single root and
          * combined offset. Mirrors the read-path lowering. */
         irCollapseClassRefChain(&cls, &offset);
+        if (cls && cls->kind == AST_COMPOUND_LIT) {
+            /* `(T){...}.field`: build the unnamed local, then read it */
+            irLowerCompoundLiteralInit(ctx, cls);
+            cls = cls->declvar;
+        }
 
         if (astIsUnOpKind(cls, AST_UN_OP_DEREF)) {
             /* Pointer-to-class field write: evaluate the pointer, add the
@@ -1524,6 +1536,8 @@ static IrValue *irLowerAssign(IrCtx *ctx, Ast *ast) {
  * this avoids paying for that on the common fully-written case. */
 static int irInitCoversType(AstType *ty, Ast *init) {
     if (!ty || !init) return 0;
+    /* A designator gap is skipped below, so it leaves a hole */
+    if (init->flags & AST_FLAG_INIT_GAP) return 0;
     if (init->kind != AST_ARRAY_INIT) return 1;
     if (!init->arrayinit) return 0;
 
@@ -1584,6 +1598,11 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
             Ast *item = (Ast *)it->value;
             AstType *fld = astClassFieldAt(target_ty, idx);
             int foff = offset_bytes + (fld ? fld->offset : idx * 8);
+            if (item->flags & AST_FLAG_INIT_GAP) {
+                /* Cleared already (irInitCoversType said so) */
+                idx++;
+                continue;
+            }
             if (item->kind == AST_ARRAY_INIT) {
                 irLowerArrayInitWalk(ctx, base, foff, fld, item);
             } else if (irIsByValAggregate(fld)) {
@@ -1635,6 +1654,10 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
 
     listForEach(init->arrayinit) {
         Ast *item = (Ast *)it->value;
+        if ((item->flags & AST_FLAG_INIT_GAP) && parent_is_array && elem_ty) {
+            offset_bytes += elem_ty->size;
+            continue;
+        }
         if (item->kind == AST_ARRAY_INIT) {
             /* Recurse to calculate the full size */
             irLowerArrayInitWalk(ctx, base, offset_bytes, elem_ty, item);
@@ -1880,6 +1903,11 @@ IrValue *irLowerClassRef(IrCtx *ctx, Ast *ast) {
     int offset = ast->type->offset;
 
     irCollapseClassRefChain(&cls, &offset);
+        if (cls && cls->kind == AST_COMPOUND_LIT) {
+            /* `(T){...}.field`: build the unnamed local, then read it */
+            irLowerCompoundLiteralInit(ctx, cls);
+            cls = cls->declvar;
+        }
 
     if (astIsUnOpKind(cls, AST_UN_OP_DEREF)) {
         IrValue *ptr_val = irExpr(ctx, cls->operand);
@@ -2007,6 +2035,11 @@ IrValue *irLowerUnOp(IrCtx *ctx, Ast *ast) {
             return irExpr(ctx, operand->operand);
         }
         IrValue *src = NULL;
+        if (operand->kind == AST_COMPOUND_LIT) {
+            /* `&(T){...}`: build the unnamed local, take its address */
+            irLowerCompoundLiteralInit(ctx, operand);
+            operand = operand->declvar;
+        }
         if (operand->kind == AST_LVAR) {
             src = irFnGetVar(ctx->cur_func, operand->lvar_id);
             if (!src) loggerPanic("&lvar on unknown lvar\n");
@@ -2202,6 +2235,11 @@ IrValue *irLowerUnOp(IrCtx *ctx, Ast *ast) {
     return is_post ? cur : new_val;
 }
 
+static void irLowerCompoundLiteralInit(IrCtx *ctx, Ast *lit) {
+    Ast *decl = astDecl(lit->declvar, lit->declinit);
+    irLowerAst(ctx, decl);
+}
+
 /* `cond ? then : els`: branch, then merge the two values with a phi. */
 static IrValue *irLowerTernary(IrCtx *ctx, Ast *ast) {
     IrBlock *then_block = irBlockNew();
@@ -2252,6 +2290,10 @@ IrValue *irExpr(IrCtx *ctx, Ast *ast) {
     switch (ast->kind) {
         case AST_TERNARY:
             return irLowerTernary(ctx, ast);
+
+        case AST_COMPOUND_LIT:
+            irLowerCompoundLiteralInit(ctx, ast);
+            return irExpr(ctx, ast->declvar);
 
         case AST_BINOP: {
             if (astIsBinOpKind(ast, AST_BIN_OP_ASSIGN) ||
@@ -3092,6 +3134,7 @@ void irLowerAst(IrCtx *ctx, Ast *ast) {
         case AST_LVAR:
             break;
 
+        case AST_COMPOUND_LIT:
         case AST_TERNARY:
         case AST_BINOP: {
             irExpr(ctx, ast);
@@ -3282,6 +3325,13 @@ static void irEscapeWalk(Ast *ast, Set *escape) {
 
         case AST_CAST: {
             irEscapeWalk(ast->operand, escape);
+            return;
+        }
+
+        case AST_COMPOUND_LIT: {
+            /* Its address is usually what is wanted: never promote it */
+            if (ast->declvar) setAdd(escape, (void *)(u64)ast->declvar->lvar_id);
+            irEscapeWalk(ast->declinit, escape);
             return;
         }
 
