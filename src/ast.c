@@ -1174,8 +1174,10 @@ start_routine:
             goto error;
         }
 
-        if (ptr2->kind == ptr1->kind) {
-            /* `p - q` can be negative and a comparison is a truth value */
+        if (ptr2->kind == ptr1->kind ||
+            (ptr1->kind == AST_TYPE_POINTER && ptr2->kind == AST_TYPE_FUNC)) {
+            /* `p - q` can be negative and a comparison is a truth value;
+             * `fp == f` compares a pointer with a function's address */
             return astTypeCopy(ast_int_type);
         }
 

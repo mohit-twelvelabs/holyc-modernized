@@ -1919,7 +1919,10 @@ Ast *parseCaseLabel(Cctrl *cc, Lexeme *tok) {
         if (stmt && stmt->kind != AST_CASE && stmt->kind != AST_DEFAULT) {
             listAppend(stmts,stmt);
         }
-        if (stmt->kind == AST_COMPOUND_STMT || stmt->kind == AST_CASE ||
+        /* HolyC ends a case at a `{...}` block; in C the case runs on
+         * to the next label */
+        if ((stmt->kind == AST_COMPOUND_STMT &&
+             !(cc->flags & CCTRL_C_SOURCE)) || stmt->kind == AST_CASE ||
                 stmt->kind == AST_DEFAULT || stmt->kind == AST_BREAK || stmt->kind == AST_RETURN
                 || stmt->kind == AST_GOTO) break;
         peek = cctrlTokenPeek(cc);
@@ -1950,7 +1953,8 @@ Ast *parseDefaultStatement(Cctrl *cc) {
         if (stmt && stmt->kind != AST_CASE) {
             listAppend(stmts,stmt);
         }
-        if (stmt->kind == AST_COMPOUND_STMT || stmt->kind == AST_CASE || stmt->kind == AST_BREAK || stmt->kind == AST_RETURN
+        if ((stmt->kind == AST_COMPOUND_STMT &&
+             !(cc->flags & CCTRL_C_SOURCE)) || stmt->kind == AST_CASE || stmt->kind == AST_BREAK || stmt->kind == AST_RETURN
                 || stmt->kind == AST_GOTO) break;
         peek = cctrlTokenPeek(cc);
         if (tokenPunctIs(peek,'}')) break;
@@ -2080,6 +2084,20 @@ Ast *parseStatement(Cctrl *cc) {
 
                 AstType *type = parseFullType(cc);
                 tok = cctrlTokenGet(cc);
+
+                static Lexeme static_fnptr_name;
+                if (tokenPunctIs(tok,'(') &&
+                    tokenPunctIs(cctrlTokenPeek(cc),'*') &&
+                    cctrlTokenPeekBy(cc,1) &&
+                    cctrlTokenPeekBy(cc,1)->tk_type == TK_IDENT)
+                {
+                    /* `static int (*fp)(int) = f;`, or an array of them */
+                    char *fp_name;
+                    int fp_len;
+                    static_fnptr_name = *cctrlTokenPeekBy(cc,1);
+                    type = parseFunctionPointerType(cc,&fp_name,&fp_len,type);
+                    tok = &static_fnptr_name;
+                }
 
                 if (tok->tk_type != TK_IDENT) {
                     cctrlTokenRewind(cc);
@@ -2324,7 +2342,8 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
                 } else {
                     cctrlTokenGet(cc);
                     var = parseFunctionPointer(cc,next_type);
-                    mapAdd(cc->localenv,var->fname->data,var);
+                    mapAdd(cc->localenv,var->kind == AST_LVAR
+                           ? var->lname->data : var->fname->data,var);
                 }
 
                 if (cc->tmp_locals) {
@@ -3180,6 +3199,15 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                     name = cctrlTokenGet(cc);
                     /* C: `extern int puts(char *);` - a function
                      * defined elsewhere, unless this file defines it */
+                    if (name->tk_type == TK_IDENT &&
+                        tokenPunctIs(cctrlTokenPeek(cc), '(') &&
+                        (cc->flags & CCTRL_C_SOURCE))
+                    {
+                        /* C: `extern` on a function changes nothing - it
+                         * may even carry the body */
+                        return parseFunctionOrDef(cc,type,name->start,
+                                                  name->len,0);
+                    }
                     if (name->tk_type == TK_IDENT &&
                         tokenPunctIs(cctrlTokenPeek(cc), '('))
                     {

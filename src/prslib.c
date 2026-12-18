@@ -111,9 +111,21 @@ AstType *parseFunctionPointerType(Cctrl *cc,
     }
     *fnptr_name = fname->start;
     *fnptr_name_len = fname->len;
+    /* `T (*name[2][3])(args)`: an array of function pointers. The
+     * dimensions come first in the source but wrap the function type,
+     * so read them against a placeholder and rebuild afterwards */
+    AstType *placeholder = astTypeCopy(ast_int_type);
+    AstType *dims = parseArrayDimensions(cc, placeholder);
     cctrlTokenExpect(cc,')');
     cctrlTokenExpect(cc,'(');
-    return parseFunctionPointerParams(cc, rettype);
+    AstType *fn = parseFunctionPointerParams(cc, rettype);
+    if (dims == placeholder) return fn;
+    int lens[16], n = 0;
+    for (AstType *t = dims; t != placeholder && n < 16; t = t->ptr) {
+        lens[n++] = t->len;
+    }
+    while (n--) fn = astMakeArrayType(fn, lens[n]);
+    return fn;
 }
 
 Ast *parseFunctionPointer(Cctrl *cc, AstType *rettype) {
@@ -126,6 +138,11 @@ Ast *parseFunctionPointer(Cctrl *cc, AstType *rettype) {
             &fnptr_name,
             &fnptr_name_len,
             rettype);
+
+    if (fnptr_type->kind == AST_TYPE_ARRAY) {
+        /* An array of function pointers is an ordinary array variable */
+        return astLVar(fnptr_type, fnptr_name, fnptr_name_len);
+    }
 
     Vec *params = fnptr_type->params;
     //fnptr_type = astMakeFunctionType(fnptr_type, params);
@@ -663,7 +680,10 @@ Ast *findFunctionDecl(Cctrl *cc, char *fname, int len) {
     Ast *decl;
     /* A local function pointer shadows a global of the same name */
     if (cc->localenv && (decl = mapGetLen(cc->localenv,fname,len)) != NULL &&
-        (decl->kind == AST_FUNPTR || decl->kind == AST_LVAR)) {
+        (decl->kind == AST_FUNPTR || decl->kind == AST_LVAR ||
+         (decl->kind == AST_GVAR && decl->type &&
+          decl->type->kind == AST_TYPE_FUNC))) {
+        /* the last: a `static` local function pointer */
         return decl;
     }
     if ((decl = mapGetLen(cc->global_env,fname,len)) != NULL) {
@@ -1930,6 +1950,7 @@ static Ast *parseCallValue(Cctrl *cc, Ast *fn) {
     Ast *sig = astFunctionPtr(ft, (char *)expr_call, len, ft->params);
     Vec *argv = parseArgv(cc,sig,')',(char *)expr_call,len);
     parseFunctionArgumentCheck(cc,sig,argv,(char *)expr_call,len);
+    parseCoerceArgs(sig, argv);
     return astFunctionPtrCall(ft->rettype,(char *)expr_call,len,argv,callee);
 }
 
@@ -2240,6 +2261,7 @@ Ast *parsePostFixExpr(Cctrl *cc) {
                 int len = strlen(ast->field);
                 Vec *argv = parseArgv(cc,ast,')',ast->field,len);
                 parseFunctionArgumentCheck(cc,ast,argv,ast->field,len);
+                parseCoerceArgs(ast, argv);
                 ast = astFunctionPtrCall(
                         ast->type->rettype,
                         ast->field,
