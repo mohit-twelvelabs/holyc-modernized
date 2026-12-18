@@ -55,6 +55,7 @@ enum CliArgType {
     CLI_TERRY,
     CLI_TO_STDOUT,
     CLI_TRANSPILE,
+    CLI_BAPTIZE,
     CLI_VERSION,
     CLI_WERROR,
 };
@@ -100,6 +101,7 @@ typedef struct CliArgs {
     int repl;
     int assemble;
     int transpile;
+    int baptize;
     int to_stdout;
     int fPIC;
     int werror;

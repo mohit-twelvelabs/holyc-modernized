@@ -1,0 +1,1010 @@
+/* Baptize: C made HolyC.
+ *
+ * `hcc -baptize file.c` parses a C file with hcc's C front end and prints
+ * the same program as HolyC. It prints the parsed program, not the source
+ * text, because HolyC's arithmetic is 64-bit: `u32 - 1 > 5` holds in C
+ * and does not in HolyC. Every place where C would narrow a value or
+ * convert it between signed and unsigned gets an explicit cast, so the
+ * HolyC program computes what the C program computed.
+ *
+ * Only what the file itself defines is printed. Its #include lines are
+ * copied as written: hcc reads C headers with C's rules, from HolyC too.
+ * Macros, enum names and comments do not survive; they were gone once the
+ * file was parsed. */
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "aostr.h"
+#include "ast.h"
+#include "baptize.h"
+#include "cctrl.h"
+#include "containers.h"
+#include "lexer.h"
+#include "list.h"
+#include "util.h"
+
+typedef struct Bap {
+    Cctrl *cc;
+    u32 file_id;
+    AoStr *fwd;      /* class X; forward declarations */
+    AoStr *defs;     /* class and union definitions, dependency order */
+    Map *type_names; /* AstType * -> AoStr * name */
+    Set *defined;    /* AstType * whose definition is in `defs` */
+    Set *declared;   /* AstType * with a forward declaration */
+    Set *names_used; /* every name given to a type */
+    int anon;
+    int lvl;         /* how tightly the last expression printed binds */
+} Bap;
+
+static AoStr *bapExpr(Bap *b, Ast *ast);
+static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent);
+static AoStr *bapDecl(Bap *b, AstType *type, const char *inner);
+static AoStr *bapTypeName(Bap *b, AstType *t);
+
+/* ---------------- types ---------------- */
+
+static int bapIsInt(AstType *t) {
+    return t && (t->kind == AST_TYPE_INT || t->kind == AST_TYPE_CHAR);
+}
+
+static int bapIsFloat(AstType *t) {
+    return t && t->kind == AST_TYPE_FLOAT;
+}
+
+static int bapIsAggregate(AstType *t) {
+    return t && (t->kind == AST_TYPE_CLASS || t->kind == AST_TYPE_UNION);
+}
+
+static const char *bapIntName(AstType *t) {
+    switch (t->size) {
+        case 1: return t->issigned ? "I8" : "U8";
+        case 2: return t->issigned ? "I16" : "U16";
+        case 4: return t->issigned ? "I32" : "U32";
+        default: return t->issigned ? "I64" : "U64";
+    }
+}
+
+/* The name of a typedef of `t`, if any */
+static AoStr *bapTypedefName(Bap *b, AstType *t) {
+    if (!b->cc->typedefs) return NULL;
+    MapIter it;
+    mapIterInit(b->cc->typedefs, &it);
+    while (mapIterNext(&it)) {
+        if (it.node->value == t) {
+            return aoStrPrintf("%.*s", (int)it.node->key_len,
+                               (char *)it.node->key);
+        }
+    }
+    return NULL;
+}
+
+static int bapNameTaken(Bap *b, const char *name) {
+    Cctrl *cc = b->cc;
+    if (setHas(b->names_used, (void *)name)) return 1;
+    if (cc->global_env && mapGet(cc->global_env, (void *)name)) return 1;
+    return 0;
+}
+
+static int bapIsAnonMember(char *key, s64 key_len) {
+    return key_len > 10 && !strncmp(key, "cls_label ", 10);
+}
+
+static void bapFields(Bap *b, AoStr *out, Map *fields, Set *seen, int indent);
+
+/* Make sure a class or union from this file is defined in `defs` before
+ * anything that needs its size */
+static void bapDefine(Bap *b, AstType *t) {
+    while (t && (t->kind == AST_TYPE_ARRAY)) t = t->ptr;
+    if (!bapIsAggregate(t) || !t->fields) return;
+    if (t->file_id != b->file_id) return; /* from a header */
+    if (setHas(b->defined, t)) return;
+    setAdd(b->defined, t);
+    AoStr *name = bapTypeName(b, t);
+
+    /* Members held by value must be complete first */
+    MapIter it;
+    mapIterInit(t->fields, &it);
+    while (mapIterNext(&it)) {
+        AstType *f = it.node->value;
+        if (bapIsAnonMember(it.node->key, it.node->key_len)) {
+            /* printed inline, but its own members may need definitions */
+            MapIter in;
+            mapIterInit(f->fields, &in);
+            while (mapIterNext(&in)) bapDefine(b, in.node->value);
+            continue;
+        }
+        if (f != t) bapDefine(b, f);
+    }
+
+    AoStr *def = aoStrNew();
+    aoStrCatPrintf(def, "%s %s\n{\n",
+                   t->kind == AST_TYPE_UNION ? "union" : "class", name->data);
+    Set *seen = setNew(16, &set_cstring_type);
+    bapFields(b, def, t->fields, seen, 2);
+    aoStrCatPrintf(def, "};\n\n");
+    aoStrCatAoStr(b->defs, def);
+}
+
+static void bapFields(Bap *b, AoStr *out, Map *fields, Set *seen, int indent) {
+    MapIter it;
+    mapIterInit(fields, &it);
+    while (mapIterNext(&it)) {
+        char *key = it.node->key;
+        s64 key_len = it.node->key_len;
+        AstType *f = it.node->value;
+        char *name = strndup(key, key_len);
+        if (setHas(seen, name)) continue;
+        setAdd(seen, name);
+        if (bapIsAnonMember(key, key_len)) {
+            aoStrCatRepeat(out, " ", indent);
+            aoStrCatPrintf(out, "%s\n",
+                           f->kind == AST_TYPE_UNION ? "union" : "class");
+            aoStrCatRepeat(out, " ", indent);
+            aoStrCatPrintf(out, "{\n");
+            bapFields(b, out, f->fields, seen, indent + 2);
+            aoStrCatRepeat(out, " ", indent);
+            aoStrCatPrintf(out, "};\n");
+            continue;
+        }
+        AoStr *decl = bapDecl(b, f, name);
+        aoStrCatRepeat(out, " ", indent);
+        if (f->bit_width > 0) {
+            aoStrCatPrintf(out, "%s : %d;\n", decl->data, f->bit_width);
+        } else {
+            aoStrCatPrintf(out, "%s;\n", decl->data);
+        }
+    }
+}
+
+static AoStr *bapTypeName(Bap *b, AstType *t) {
+    AoStr *name = mapGet(b->type_names, t);
+    if (name) return name;
+    if (t->clsname) {
+        name = aoStrDup(t->clsname);
+    } else if ((name = bapTypedefName(b, t)) == NULL) {
+        name = aoStrPrintf("Anon%d", ++b->anon);
+    }
+    /* C keeps tags apart from ordinary names; HolyC does not */
+    while (t->file_id == b->file_id && bapNameTaken(b, name->data)) {
+        name = aoStrPrintf("%s_t", name->data);
+    }
+    setAdd(b->names_used, strdup(name->data));
+    mapAdd(b->type_names, t, name);
+    return name;
+}
+
+static AoStr *bapParams(Bap *b, Vec *params, int has_var_args) {
+    AoStr *out = aoStrNew();
+    int n = 0;
+    if (params) {
+        for (u64 i = 0; i < params->size; ++i) {
+            Ast *p = params->entries[i];
+            if (n++) aoStrCatPrintf(out, ", ");
+            if (p->kind == AST_VAR_ARGS) {
+                aoStrCatPrintf(out, "...");
+                has_var_args = 0;
+                continue;
+            }
+            char *pname = NULL;
+            AstType *pt = p->type;
+            if (p->kind == AST_DEFAULT_PARAM) {
+                pname = p->declvar->lname->data;
+                pt = p->declvar->type;
+            } else if (p->kind == AST_FUNPTR) {
+                pname = p->fname ? p->fname->data : NULL;
+            } else if (p->kind == AST_LVAR) {
+                pname = p->lname ? p->lname->data : NULL;
+            }
+            aoStrCatAoStr(out, bapDecl(b, pt, pname ? pname : ""));
+        }
+    }
+    if (has_var_args) {
+        if (n++) aoStrCatPrintf(out, ", ");
+        aoStrCatPrintf(out, "...");
+    }
+    return out;
+}
+
+/* A C declarator, inside out: `inner` is what is declared so far */
+static AoStr *bapDecl(Bap *b, AstType *t, const char *inner) {
+    if (!t) return aoStrPrintf("U0 %s", inner);
+    switch (t->kind) {
+        case AST_TYPE_VOID:
+            return *inner ? aoStrPrintf("U0 %s", inner) : aoStrPrintf("U0");
+        case AST_TYPE_INT:
+        case AST_TYPE_CHAR:
+            return *inner ? aoStrPrintf("%s %s", bapIntName(t), inner)
+                          : aoStrPrintf("%s", bapIntName(t));
+        case AST_TYPE_FLOAT: {
+            const char *n = t->size == 4 ? "F32" : "F64";
+            return *inner ? aoStrPrintf("%s %s", n, inner)
+                          : aoStrPrintf("%s", n);
+        }
+        case AST_TYPE_CLASS:
+        case AST_TYPE_UNION: {
+            AoStr *name = bapTypeName(b, t);
+            if (t->file_id == b->file_id && !setHas(b->defined, t) &&
+                !setHas(b->declared, t)) {
+                setAdd(b->declared, t);
+                aoStrCatPrintf(b->fwd, "%s %s;\n",
+                        t->kind == AST_TYPE_UNION ? "union" : "class",
+                        name->data);
+            }
+            return *inner ? aoStrPrintf("%s %s", name->data, inner)
+                          : aoStrPrintf("%s", name->data);
+        }
+        case AST_TYPE_POINTER: {
+            AstType *to = t->ptr;
+            int wrap = to && (to->kind == AST_TYPE_ARRAY ||
+                              (to->kind == AST_TYPE_FUNC && to->c_fn_object));
+            AoStr *in = wrap ? aoStrPrintf("(*%s)", inner)
+                             : aoStrPrintf("*%s", inner);
+            return bapDecl(b, to, in->data);
+        }
+        case AST_TYPE_ARRAY: {
+            AoStr *in = t->len >= 0 ? aoStrPrintf("%s[%d]", inner, t->len)
+                                    : aoStrPrintf("%s[]", inner);
+            return bapDecl(b, t->ptr, in->data);
+        }
+        case AST_TYPE_FUNC: {
+            AoStr *params = bapParams(b, t->params, t->has_var_args);
+            AoStr *in = t->c_fn_object
+                ? aoStrPrintf("%s(%s)", inner, params->data)
+                : aoStrPrintf("(*%s)(%s)", inner, params->data);
+            return bapDecl(b, t->rettype, in->data);
+        }
+        default:
+            return aoStrPrintf("I64 %s", inner);
+    }
+}
+
+static AoStr *bapTypeStr(Bap *b, AstType *t) {
+    return bapDecl(b, t, "");
+}
+
+/* ---------------- expressions ---------------- */
+
+/* How tightly a printed expression binds, so parentheses go only where
+ * C's grammar (which HolyC shares) needs them */
+enum { LV_POSTFIX = 0, LV_UNARY = 1, LV_BINARY = 2, LV_COMMA = 3 };
+
+static AstType bap_i32 = { .kind = AST_TYPE_INT, .size = 4, .issigned = 1 };
+static AstType bap_u32 = { .kind = AST_TYPE_INT, .size = 4, .issigned = 0 };
+static AstType bap_i64 = { .kind = AST_TYPE_INT, .size = 8, .issigned = 1 };
+static AstType bap_u64 = { .kind = AST_TYPE_INT, .size = 8, .issigned = 0 };
+
+/* C's integer promotion */
+static AstType *bapPromote(AstType *t) {
+    if (t->size < 4) return &bap_i32;
+    return t;
+}
+
+/* C's usual arithmetic conversions for two integer operands */
+static AstType *bapCommon(AstType *l, AstType *r) {
+    l = bapPromote(l);
+    r = bapPromote(r);
+    int size = l->size > r->size ? l->size : r->size;
+    int sg;
+    if (l->size == r->size) sg = l->issigned && r->issigned;
+    else if (l->size > r->size) sg = l->issigned;
+    else sg = r->issigned;
+    if (size == 4) return sg ? &bap_i32 : &bap_u32;
+    return sg ? &bap_i64 : &bap_u64;
+}
+
+/* `s`, printed at level `lvl`, as an operand that may bind no looser
+ * than `max` */
+static AoStr *bapAt(AoStr *s, int lvl, int max) {
+    if (lvl > max) return aoStrPrintf("(%s)", s->data);
+    return s;
+}
+
+static AoStr *bapOperand(Bap *b, Ast *ast, int max) {
+    AoStr *s = bapExpr(b, ast);
+    return bapAt(s, b->lvl, max);
+}
+
+/* `(T)x`; sets the level */
+static AoStr *bapCast(Bap *b, AstType *t, AoStr *s, int lvl) {
+    AoStr *in = bapAt(s, lvl, LV_UNARY);
+    b->lvl = LV_UNARY;
+    return aoStrPrintf("(%s)%s", bapTypeStr(b, t)->data, in->data);
+}
+
+/* Does converting a `from` to a `to` change what HolyC's 64-bit
+ * register holds? */
+static int bapNeedsConvert(AstType *to, AstType *from) {
+    if (!to || !from) return 0;
+    if (bapIsInt(to) && bapIsInt(from)) {
+        if (from->size == to->size && !!from->issigned == !!to->issigned) {
+            return 0;
+        }
+        /* a wider type holds every value of a narrower one of its sign,
+         * and a wider signed one every unsigned narrower value */
+        if (to->size > from->size && (to->issigned || !from->issigned)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (bapIsFloat(to) && bapIsFloat(from)) return to->size != from->size;
+    return (bapIsInt(to) || bapIsFloat(to)) &&
+           (bapIsInt(from) || bapIsFloat(from));
+}
+
+/* `e` converted to `to` as C would convert it */
+static AoStr *bapCastTo(Bap *b, AstType *to, Ast *e) {
+    AoStr *s = bapExpr(b, e);
+    if (!bapNeedsConvert(to, e->type)) return s;
+    if (e->kind == AST_LITERAL && bapIsInt(to) && bapIsInt(e->type)) {
+        /* a constant that fits needs no cast */
+        s64 v = e->i64;
+        int fits = to->size == 8 ? (to->issigned || v >= 0)
+                 : to->issigned ? (v >= -(1LL << (to->size * 8 - 1)) &&
+                                   v < (1LL << (to->size * 8 - 1)))
+                                : (v >= 0 && v < (1LL << (to->size * 8)));
+        if (fits) return s;
+    }
+    return bapCast(b, to, s, b->lvl);
+}
+
+static int bapIsArith(AstBinOp op) {
+    switch (op) {
+        case AST_BIN_OP_MUL: case AST_BIN_OP_DIV: case AST_BIN_OP_MOD:
+        case AST_BIN_OP_ADD: case AST_BIN_OP_SUB:
+        case AST_BIN_OP_BIT_AND: case AST_BIN_OP_BIT_XOR:
+        case AST_BIN_OP_BIT_OR:
+            return 1;
+        default: return 0;
+    }
+}
+
+static int bapIsCmp(AstBinOp op) {
+    return op >= AST_BIN_OP_LT && op <= AST_BIN_OP_NE;
+}
+
+static int bapIsAssign(AstBinOp op) {
+    return op >= AST_BIN_OP_ASSIGN;
+}
+
+/* A result HolyC computed in 64 bits, wrapped back into its C type */
+static AoStr *bapNarrow(Bap *b, AstType *t, AoStr *s) {
+    if ((bapIsInt(t) && t->size < 8) || (bapIsFloat(t) && t->size == 4)) {
+        return bapCast(b, t, s, b->lvl);
+    }
+    return s;
+}
+
+static AoStr *bapLiteral(Bap *b, Ast *ast) {
+    AstType *t = ast->type;
+    b->lvl = LV_POSTFIX;
+    if (bapIsFloat(t)) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.17g", ast->f64);
+        if (!strpbrk(buf, ".eEn")) strcat(buf, ".0");
+        if (buf[0] == '-') {
+            AoStr *neg = aoStrPrintf("(%s)", buf);
+            if (t->size == 4) return bapCast(b, t, neg, LV_POSTFIX);
+            return neg;
+        }
+        if (t->size == 4) return bapCast(b, t, aoStrPrintf("%s", buf), LV_POSTFIX);
+        return aoStrPrintf("%s", buf);
+    }
+    s64 v = ast->i64;
+    if (t && t->kind == AST_TYPE_CHAR && v >= 32 && v < 127 &&
+        v != '\'' && v != '\\') {
+        return aoStrPrintf("'%c'", (char)v);
+    }
+    if (t && !t->issigned && t->size == 8) {
+        return aoStrPrintf("0x%llX", (unsigned long long)v);
+    }
+    if (v == LLONG_MIN) return aoStrPrintf("0x8000000000000000");
+    if (v < 0) return aoStrPrintf("(%lld)", (long long)v);
+    if (t && bapIsInt(t) && t->size == 4 && !t->issigned) {
+        /* `1u` is U32: it makes the other operand unsigned */
+        return bapCast(b, t, aoStrPrintf("%lld", (long long)v), LV_POSTFIX);
+    }
+    return aoStrPrintf("%lld", (long long)v);
+}
+
+static int bapIsFunctionValue(Ast *ast) {
+    return ast->kind == AST_FUNC || ast->kind == AST_FUN_PROTO ||
+           ast->kind == AST_EXTERN_FUNC;
+}
+
+static AoStr *bapArgs(Bap *b, Vec *args, Vec *params) {
+    AoStr *out = aoStrNew();
+    if (!args) return out;
+    for (u64 i = 0; i < args->size; ++i) {
+        Ast *a = args->entries[i];
+        if (i) aoStrCatPrintf(out, ", ");
+        AstType *pt = NULL;
+        if (params && i < params->size) {
+            Ast *p = params->entries[i];
+            if (p->kind == AST_DEFAULT_PARAM) pt = p->declvar->type;
+            else if (p->kind != AST_VAR_ARGS) pt = p->type;
+        }
+        AoStr *s;
+        if (pt) {
+            s = bapCastTo(b, pt, a);
+        } else if (bapIsFloat(a->type) && a->type->size == 4) {
+            /* C passes a float through `...` as a double */
+            s = bapCast(b, &(AstType){ .kind = AST_TYPE_FLOAT, .size = 8 },
+                        bapExpr(b, a), b->lvl);
+        } else {
+            s = bapExpr(b, a);
+        }
+        aoStrCatAoStr(out, bapAt(s, b->lvl, LV_BINARY));
+    }
+    return out;
+}
+
+/* A lowered bitfield write, printed as it was written */
+static AoStr *bapBitfieldUpdate(Bap *b, AstBitfieldUpdate *u) {
+    AoStr *lhs = bapOperand(b, u->unit, LV_UNARY);
+    AoStr *out;
+    int is_one = u->rhs && u->rhs->kind == AST_LITERAL && u->rhs->i64 == 1;
+    if (!u->is_assign && is_one && (u->op == AST_BIN_OP_ADD ||
+                                    u->op == AST_BIN_OP_SUB)) {
+        const char *pp = u->op == AST_BIN_OP_ADD ? "++" : "--";
+        out = u->yield_old ? aoStrPrintf("%s%s", lhs->data, pp)
+                           : aoStrPrintf("%s%s", pp, lhs->data);
+        b->lvl = u->yield_old ? LV_POSTFIX : LV_UNARY;
+        return out;
+    }
+    AoStr *rhs = bapOperand(b, u->rhs, LV_BINARY);
+    if (u->is_assign) {
+        out = aoStrPrintf("%s = %s", lhs->data, rhs->data);
+    } else {
+        out = aoStrPrintf("%s %s= %s", lhs->data,
+                          astBinOpKindToString(u->op), rhs->data);
+    }
+    b->lvl = LV_BINARY;
+    return out;
+}
+
+static AoStr *bapBinop(Bap *b, Ast *ast) {
+    AstBinOp op = ast->binop;
+    const char *ops = astBinOpKindToString(op);
+    Ast *l = ast->left, *r = ast->right;
+    AstType *lt = l->type, *rt = r->type;
+
+    if (bapIsAssign(op)) {
+        AoStr *ls = bapOperand(b, l, LV_UNARY);
+        AoStr *rs;
+        if (op == AST_BIN_OP_ASSIGN) {
+            rs = bapCastTo(b, lt, r);
+        } else if (op == AST_BIN_OP_SHL_ASSIGN || op == AST_BIN_OP_SHR_ASSIGN) {
+            rs = bapExpr(b, r);
+        } else if (bapIsInt(lt) && bapIsInt(rt)) {
+            rs = bapCastTo(b, bapCommon(lt, rt), r);
+        } else {
+            rs = bapExpr(b, r);
+        }
+        rs = bapAt(rs, b->lvl, LV_BINARY);
+        b->lvl = LV_BINARY;
+        return aoStrPrintf("%s %s %s", ls->data, ops, rs->data);
+    }
+
+    if (op == AST_BIN_OP_LOG_AND || op == AST_BIN_OP_LOG_OR) {
+        AoStr *ls = bapOperand(b, l, LV_UNARY);
+        AoStr *rs = bapOperand(b, r, LV_UNARY);
+        b->lvl = LV_BINARY;
+        return aoStrPrintf("%s %s %s", ls->data, ops, rs->data);
+    }
+
+    AoStr *ls, *rs;
+    if ((bapIsArith(op) || bapIsCmp(op)) && bapIsInt(lt) && bapIsInt(rt)) {
+        AstType *ct = bapCommon(lt, rt);
+        ls = bapCastTo(b, ct, l); ls = bapAt(ls, b->lvl, LV_UNARY);
+        rs = bapCastTo(b, ct, r); rs = bapAt(rs, b->lvl, LV_UNARY);
+    } else {
+        ls = bapOperand(b, l, LV_UNARY);
+        rs = bapOperand(b, r, LV_UNARY);
+    }
+    AoStr *s = aoStrPrintf("%s %s %s", ls->data, ops, rs->data);
+    b->lvl = LV_BINARY;
+    if (bapIsCmp(op)) return s;
+    if (ast->type && ast->type->kind == AST_TYPE_POINTER) return s;
+    return bapNarrow(b, ast->type, s);
+}
+
+/* `op x`, kept from fusing with a sign or & that x starts with */
+static AoStr *bapPrefix(Bap *b, const char *op, AoStr *x) {
+    b->lvl = LV_UNARY;
+    char c = x->data[0];
+    if ((c == '-' || c == '+' || c == '&') && op[strlen(op) - 1] == c) {
+        return aoStrPrintf("%s(%s)", op, x->data);
+    }
+    return aoStrPrintf("%s%s", op, x->data);
+}
+
+static AoStr *bapUnop(Bap *b, Ast *ast) {
+    Ast *o = ast->operand;
+    switch (ast->unop) {
+        case AST_UN_OP_POST_INC:
+        case AST_UN_OP_POST_DEC: {
+            AoStr *x = bapOperand(b, o, LV_POSTFIX);
+            b->lvl = LV_POSTFIX;
+            return aoStrPrintf("%s%s", x->data,
+                    ast->unop == AST_UN_OP_POST_INC ? "++" : "--");
+        }
+        case AST_UN_OP_PRE_INC:
+        case AST_UN_OP_PRE_DEC: {
+            AoStr *x = bapOperand(b, o, LV_UNARY);
+            AoStr *s = bapPrefix(b, ast->unop == AST_UN_OP_PRE_INC ? "++" : "--", x);
+            return bapNarrow(b, o->type, s);
+        }
+        case AST_UN_OP_PLUS:
+            return bapExpr(b, o);
+        case AST_UN_OP_MINUS:
+        case AST_UN_OP_BIT_NOT: {
+            AoStr *x = bapCastTo(b, ast->type, o);
+            x = bapAt(x, b->lvl, LV_UNARY);
+            AoStr *s = bapPrefix(b, ast->unop == AST_UN_OP_MINUS ? "-" : "~", x);
+            return bapNarrow(b, ast->type, s);
+        }
+        case AST_UN_OP_LOG_NOT:
+            return bapPrefix(b, "!", bapOperand(b, o, LV_UNARY));
+        case AST_UN_OP_ADDR_OF:
+            if (bapIsFunctionValue(o)) return bapExpr(b, o);
+            return bapPrefix(b, "&", bapOperand(b, o, LV_UNARY));
+        case AST_UN_OP_DEREF:
+            /* p[i] is *(p + i) */
+            if (o->kind == AST_BINOP && o->binop == AST_BIN_OP_ADD &&
+                o->left->type && (o->left->type->kind == AST_TYPE_POINTER ||
+                                  o->left->type->kind == AST_TYPE_ARRAY) &&
+                bapIsInt(o->right->type)) {
+                AoStr *base = bapOperand(b, o->left, LV_POSTFIX);
+                AoStr *idx = bapOperand(b, o->right, LV_BINARY);
+                b->lvl = LV_POSTFIX;
+                return aoStrPrintf("%s[%s]", base->data, idx->data);
+            }
+            return bapPrefix(b, "*", bapOperand(b, o, LV_UNARY));
+        default:
+            return bapPrefix(b, astUnOpKindToString(ast->unop),
+                             bapOperand(b, o, LV_UNARY));
+    }
+}
+
+static AoStr *bapInit(Bap *b, Ast *init, AstType *t) {
+    if (init->kind == AST_ARRAY_INIT) {
+        AoStr *out = aoStrPrintf("{");
+        int i = 0;
+        listForEach(init->arrayinit) {
+            Ast *e = it->value;
+            if (i++) aoStrCatPrintf(out, ", ");
+            AstType *et = t && t->kind == AST_TYPE_ARRAY ? t->ptr : NULL;
+            AoStr *s = et ? bapInit(b, e, et) : bapExpr(b, e);
+            aoStrCatAoStr(out, bapAt(s, b->lvl, LV_BINARY));
+        }
+        aoStrCatPrintf(out, "}");
+        b->lvl = LV_POSTFIX;
+        return out;
+    }
+    if (t && (bapIsInt(t) || bapIsFloat(t))) return bapCastTo(b, t, init);
+    return bapExpr(b, init);
+}
+
+static AoStr *bapExpr(Bap *b, Ast *ast) {
+    b->lvl = LV_POSTFIX;
+    if (!ast) return aoStrNew();
+    if (ast->bf_update) return bapBitfieldUpdate(b, ast->bf_update);
+    if (ast->bitfield) {
+        /* a lowered bitfield read: the field, by name */
+        return bapExpr(b, ast->bitfield->unit);
+    }
+    switch (ast->kind) {
+        case AST_LITERAL:
+            return bapLiteral(b, ast);
+        case AST_STRING:
+            /* sval keeps the literal as written, escapes and all */
+            return aoStrPrintf("\"%s\"", ast->sval->data);
+        case AST_LVAR:
+            return aoStrDup(ast->lname);
+        case AST_GVAR:
+            return aoStrDup(ast->gname);
+        case AST_FUNC:
+        case AST_FUN_PROTO:
+        case AST_EXTERN_FUNC:
+            /* In HolyC a bare function name calls it */
+            b->lvl = LV_UNARY;
+            return aoStrPrintf("&%s", ast->fname->data);
+        case AST_FUNPTR:
+            return aoStrDup(ast->fname);
+        case AST_FUNCALL:
+        case AST_ASM_FUNCALL: {
+            Vec *params = NULL;
+            Ast *fn = mapGetLen(b->cc->global_env, ast->fname->data,
+                                ast->fname->len);
+            if (fn && fn->params) params = fn->params;
+            else if (fn && fn->type && fn->type->kind == AST_TYPE_FUNC) {
+                params = fn->type->params;
+            }
+            AoStr *args = bapArgs(b, ast->args, params);
+            b->lvl = LV_POSTFIX;
+            return aoStrPrintf("%s(%s)", ast->fname->data, args->data);
+        }
+        case AST_FUNPTR_CALL: {
+            AoStr *callee = ast->ref ? bapOperand(b, ast->ref, LV_POSTFIX)
+                                     : aoStrDup(ast->fname);
+            AstType *ft = ast->ref ? ast->ref->type : NULL;
+            if (ft && ft->kind == AST_TYPE_POINTER) ft = ft->ptr;
+            Vec *params = ft && ft->kind == AST_TYPE_FUNC ? ft->params : NULL;
+            AoStr *args = bapArgs(b, ast->args, params);
+            b->lvl = LV_POSTFIX;
+            return aoStrPrintf("%s(%s)", callee->data, args->data);
+        }
+        case AST_CLASS_REF: {
+            Ast *cls = ast->cls;
+            AoStr *s;
+            if (cls->kind == AST_UNOP && cls->unop == AST_UN_OP_DEREF &&
+                cls->deref_symbol == TK_ARROW) {
+                AoStr *p = bapOperand(b, cls->operand, LV_POSTFIX);
+                s = aoStrPrintf("%s->%s", p->data, ast->field);
+            } else {
+                AoStr *o = bapOperand(b, cls, LV_POSTFIX);
+                s = aoStrPrintf("%s.%s", o->data, ast->field);
+            }
+            b->lvl = LV_POSTFIX;
+            return s;
+        }
+        case AST_BINOP:
+            return bapBinop(b, ast);
+        case AST_UNOP:
+            return bapUnop(b, ast);
+        case AST_CAST:
+            if (ast->type && ast->type->kind == AST_TYPE_VOID) {
+                return bapExpr(b, ast->operand);
+            }
+            {
+                AoStr *x = bapExpr(b, ast->operand);
+                return bapCast(b, ast->type, x, b->lvl);
+            }
+        case AST_TERNARY: {
+            AstType *t = ast->type;
+            int arith = bapIsInt(t) || bapIsFloat(t);
+            AoStr *c = bapOperand(b, ast->cond, LV_UNARY);
+            AoStr *th = arith ? bapCastTo(b, t, ast->then) : bapExpr(b, ast->then);
+            th = bapAt(th, b->lvl, LV_UNARY);
+            AoStr *el = arith ? bapCastTo(b, t, ast->els) : bapExpr(b, ast->els);
+            el = bapAt(el, b->lvl, LV_UNARY);
+            b->lvl = LV_BINARY;
+            return aoStrPrintf("%s ? %s : %s", c->data, th->data, el->data);
+        }
+        case AST_SEQ: {
+            AoStr *out = aoStrNew();
+            int i = 0;
+            listForEach(ast->stms) {
+                if (i++) aoStrCatPrintf(out, ", ");
+                aoStrCatAoStr(out, bapOperand(b, it->value, LV_BINARY));
+            }
+            b->lvl = LV_COMMA;
+            return out;
+        }
+        case AST_COMPOUND_LIT: {
+            AstType *t = ast->declvar ? ast->declvar->type : ast->type;
+            bapDefine(b, t);
+            AoStr *init = bapInit(b, ast->declinit, t);
+            b->lvl = LV_POSTFIX;
+            return aoStrPrintf("(%s)%s", bapTypeStr(b, t)->data, init->data);
+        }
+        case AST_SIZEOF:
+            return aoStrPrintf("sizeof(%s)", bapTypeStr(b, ast->type)->data);
+        case AST_ARRAY_INIT:
+            return bapInit(b, ast, ast->type);
+        case AST_DEFAULT_PARAM:
+            return aoStrDup(ast->declvar->lname);
+        default:
+            return aoStrPrintf("/* baptize: %s */0",
+                               astKindToString(ast->kind));
+    }
+}
+
+/* ---------------- statements ---------------- */
+
+static void bapIndent(AoStr *out, int indent) {
+    if (indent > 0) aoStrCatRepeat(out, " ", indent);
+}
+
+static AoStr *bapDeclStmt(Bap *b, Ast *ast) {
+    Ast *v = ast->declvar;
+    char *name = v->kind == AST_LVAR ? v->lname->data
+               : v->kind == AST_GVAR ? v->gname->data
+               : v->fname ? v->fname->data : "";
+    bapDefine(b, v->type);
+    AoStr *d = bapDecl(b, v->type, name);
+    if (v->kind == AST_GVAR && v->is_static) {
+        d = aoStrPrintf("static %s", d->data);
+    }
+    if (ast->declinit) {
+        return aoStrPrintf("%s = %s", d->data,
+                           bapInit(b, ast->declinit, v->type)->data);
+    }
+    return d;
+}
+
+/* A body is always a block: indent is that of its statements */
+static void bapBody(Bap *b, AoStr *out, Ast *body, int indent) {
+    if (body && body->kind == AST_COMPOUND_STMT) {
+        bapStmt(b, out, body, indent);
+        return;
+    }
+    bapIndent(out, indent - 2);
+    aoStrCatPrintf(out, "{\n");
+    if (body) bapStmt(b, out, body, indent);
+    bapIndent(out, indent - 2);
+    aoStrCatPrintf(out, "}\n");
+}
+
+static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
+    if (!ast) return;
+    switch (ast->kind) {
+        case AST_COMPOUND_STMT:
+            bapIndent(out, indent - 2);
+            aoStrCatPrintf(out, "{\n");
+            listForEach(ast->stms) {
+                bapStmt(b, out, it->value, indent);
+            }
+            bapIndent(out, indent - 2);
+            aoStrCatPrintf(out, "}\n");
+            return;
+        case AST_DECL:
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "%s;\n", bapDeclStmt(b, ast)->data);
+            return;
+        case AST_IF:
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "if (%s)\n", bapExpr(b, ast->cond)->data);
+            bapBody(b, out, ast->then, indent + 2);
+            if (ast->els) {
+                bapIndent(out, indent);
+                aoStrCatPrintf(out, "else\n");
+                bapBody(b, out, ast->els, indent + 2);
+            }
+            return;
+        case AST_WHILE:
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "while (%s)\n",
+                           bapExpr(b, ast->whilecond)->data);
+            bapBody(b, out, ast->whilebody, indent + 2);
+            return;
+        case AST_DO_WHILE:
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "do\n");
+            bapBody(b, out, ast->whilebody, indent + 2);
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "while (%s);\n",
+                           bapExpr(b, ast->whilecond)->data);
+            return;
+        case AST_FOR: {
+            AoStr *init = aoStrNew();
+            if (ast->forinit && ast->forinit->kind == AST_COMPOUND_STMT) {
+                /* `for (int i = 0, j = 1; ...)`: declared in a block */
+                bapIndent(out, indent);
+                aoStrCatPrintf(out, "{\n");
+                listForEach(ast->forinit->stms) {
+                    bapStmt(b, out, it->value, indent + 2);
+                }
+                Ast copy = *ast;
+                copy.forinit = NULL;
+                bapStmt(b, out, &copy, indent + 2);
+                bapIndent(out, indent);
+                aoStrCatPrintf(out, "}\n");
+                return;
+            }
+            if (ast->forinit) {
+                init = ast->forinit->kind == AST_DECL
+                     ? bapDeclStmt(b, ast->forinit)
+                     : bapExpr(b, ast->forinit);
+            }
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "for (%s; %s; %s)\n", init->data,
+                    ast->forcond ? bapExpr(b, ast->forcond)->data : "",
+                    ast->forstep ? bapExpr(b, ast->forstep)->data : "");
+            bapBody(b, out, ast->forbody, indent + 2);
+            return;
+        }
+        case AST_RETURN:
+            bapIndent(out, indent);
+            if (ast->retval) {
+                aoStrCatPrintf(out, "return %s;\n",
+                               bapCastTo(b, ast->type, ast->retval)->data);
+            } else {
+                aoStrCatPrintf(out, "return;\n");
+            }
+            return;
+        case AST_BREAK:
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "break;\n");
+            return;
+        case AST_CONTINUE:
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "continue;\n");
+            return;
+        case AST_GOTO:
+        case AST_JUMP: {
+            AoStr *l = ast->kind == AST_GOTO ? ast->slabel : ast->jump_label;
+            char *label = l->data;
+            if (*label == '.') label++;
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "goto %s;\n", label);
+            return;
+        }
+        case AST_LABEL: {
+            char *label = ast->slabel->data;
+            if (*label == '.') label++;
+            aoStrCatPrintf(out, "%s:\n", label);
+            return;
+        }
+        case AST_SWITCH: {
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "switch (%s)\n",
+                           bapExpr(b, ast->switch_cond)->data);
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "{\n");
+            /* default sits where the source put it */
+            s64 ncases = (s64)ast->cases->size;
+            s64 dpos = -1;
+            if (ast->case_default) {
+                dpos = ast->case_default->case_begin;
+                if (dpos < 0 || dpos > ncases) dpos = ncases;
+            }
+            for (s64 i = 0; i <= ncases; ++i) {
+                if (i == dpos) bapStmt(b, out, ast->case_default, indent + 2);
+                if (i < ncases) {
+                    bapStmt(b, out, ast->cases->entries[i], indent + 2);
+                }
+            }
+            bapIndent(out, indent);
+            aoStrCatPrintf(out, "}\n");
+            return;
+        }
+        case AST_CASE:
+        case AST_DEFAULT:
+            bapIndent(out, indent - 2);
+            if (ast->kind == AST_DEFAULT) {
+                aoStrCatPrintf(out, "default:\n");
+            } else if (ast->case_begin == ast->case_end) {
+                aoStrCatPrintf(out, "case %lld:\n", (long long)ast->case_begin);
+            } else {
+                aoStrCatPrintf(out, "case %lld ... %lld:\n",
+                               (long long)ast->case_begin,
+                               (long long)ast->case_end);
+            }
+            if (ast->case_asts) {
+                listForEach(ast->case_asts) {
+                    bapStmt(b, out, it->value, indent);
+                }
+            }
+            return;
+        case AST_STRING:
+        case AST_LITERAL:
+        case AST_LVAR:
+        case AST_GVAR:
+            /* No effect in C; in HolyC a bare string prints and a bare
+             * constant is an error */
+            return;
+        case AST_CAST:
+            if (ast->operand && (ast->operand->kind == AST_LITERAL ||
+                                 ast->operand->kind == AST_LVAR ||
+                                 ast->operand->kind == AST_GVAR)) {
+                return; /* `(void)x` */
+            }
+            /* FALLTHROUGH */
+        default: {
+            AoStr *e = bapExpr(b, ast);
+            if (e->len) {
+                bapIndent(out, indent);
+                aoStrCatPrintf(out, "%s;\n", e->data);
+            }
+            return;
+        }
+    }
+}
+
+/* ---------------- the file ---------------- */
+
+static AoStr *bapIncludes(const char *path) {
+    AoStr *out = aoStrNew();
+    FILE *fp = fopen(path, "r");
+    if (!fp) return out;
+    char line[4096];
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '#') continue;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!strncmp(p, "include", 7)) {
+            p += 7;
+            p += strspn(p, " \t");
+            aoStrCatPrintf(out, "#include %s", p);
+            if (out->data[out->len - 1] != '\n') aoStrPutChar(out, '\n');
+        }
+    }
+    fclose(fp);
+    return out;
+}
+
+static u32 bapFileId(Cctrl *cc, const char *infile) {
+    char want[PATH_MAX];
+    if (!realpath(infile, want)) return 0;
+    MapIter it;
+    mapIterInit(cc->file_map, &it);
+    while (mapIterNext(&it)) {
+        AoStr *name = it.node->value;
+        char have[PATH_MAX];
+        if (realpath(name->data, have) && !strcmp(have, want)) {
+            return (u32)(u64)it.node->key;
+        }
+    }
+    return 0;
+}
+
+static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only) {
+    AstType *ft = fn->type;
+    AoStr *params = bapParams(b, fn->params, fn->has_var_args);
+    AoStr *head = aoStrPrintf("%s(%s)", fn->fname->data, params->data);
+    AstType *ret = ft ? ft->rettype : NULL;
+    bapDefine(b, ret);
+    AoStr *decl = bapDecl(b, ret, head->data);
+    if (fn->params) {
+        for (u64 i = 0; i < fn->params->size; ++i) {
+            Ast *p = fn->params->entries[i];
+            bapDefine(b, p->type);
+        }
+    }
+    if (proto_only) return aoStrPrintf("%s;\n", decl->data);
+    AoStr *out = aoStrPrintf("%s\n", decl->data);
+    bapStmt(b, out, fn->body, 2);
+    aoStrPutChar(out, '\n');
+    return out;
+}
+
+AoStr *baptize(Cctrl *cc, const char *infile) {
+    Bap b;
+    memset(&b, 0, sizeof(b));
+    b.cc = cc;
+    b.file_id = bapFileId(cc, infile);
+    b.fwd = aoStrNew();
+    b.defs = aoStrNew();
+    b.type_names = mapNew(32, &map_uint_to_uint_type);
+    b.defined = setNew(32, &set_uint_type);
+    b.declared = setNew(32, &set_uint_type);
+    b.names_used = setNew(32, &set_cstring_type);
+
+    AoStr *protos = aoStrNew();
+    AoStr *body = aoStrNew();
+    Set *seen = setNew(32, &set_cstring_type);
+
+    listForEach(cc->ast_list) {
+        Ast *ast = it->value;
+        if (ast->file_id != b.file_id) continue;
+        if (ast->kind == AST_FUNC) {
+            if (setHas(seen, ast->fname->data)) continue;
+            setAdd(seen, ast->fname->data);
+            aoStrCatAoStr(protos, bapFunction(&b, ast, 1));
+            aoStrCatAoStr(body, bapFunction(&b, ast, 0));
+        } else if (ast->kind == AST_DECL) {
+            Ast *v = ast->declvar;
+            char *name = v->kind == AST_GVAR ? v->gname->data
+                       : v->kind == AST_LVAR ? v->lname->data : NULL;
+            if (!name || setHas(seen, name)) continue;
+            setAdd(seen, name);
+            aoStrCatPrintf(body, "%s;\n\n", bapDeclStmt(&b, ast)->data);
+        }
+    }
+
+    AoStr *out = aoStrNew();
+    aoStrCatPrintf(out, "// Baptized from %s by `hcc -baptize`\n", infile);
+    AoStr *inc = bapIncludes(infile);
+    if (inc->len) aoStrCatPrintf(out, "%s\n", inc->data);
+    if (b.fwd->len) aoStrCatPrintf(out, "%s\n", b.fwd->data);
+    aoStrCatAoStr(out, b.defs);
+    if (protos->len) aoStrCatPrintf(out, "%s\n", protos->data);
+    aoStrCatAoStr(out, body);
+    return out;
+}

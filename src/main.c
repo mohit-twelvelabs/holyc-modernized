@@ -33,6 +33,7 @@
 #include "lsp.h"
 #include "memory.h"
 #include "transpiler.h"
+#include "baptize.h"
 #include "types.h"
 #include "util.h"
 
@@ -572,6 +573,21 @@ int main(int argc, char **argv) {
          * have already been printed. Bail before codegen. */
         memoryRelease();
         return 1;
+    }
+
+    if (args.baptize) {
+        AoStr *holyc = baptize(cc, args.infile);
+        FILE *fp = stdout;
+        if (args.output_filename && strcmp(args.output_filename, "-")) {
+            fp = fopen(args.output_filename, "w");
+            if (!fp) {
+                fprintf(stderr, "hcc: cannot write %s\n", args.output_filename);
+                return 1;
+            }
+        }
+        fwrite(holyc->data, 1, holyc->len, fp);
+        if (fp != stdout) fclose(fp);
+        goto success;
     }
 
     if (args.print_ast) {

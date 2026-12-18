@@ -71,6 +71,7 @@ set(SOURCES
     prslib.c
     prsutil.c
     transpiler.c
+    baptize.c
     x86_64.c
 )
 

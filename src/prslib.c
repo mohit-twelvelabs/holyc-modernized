@@ -1870,7 +1870,15 @@ Ast *parseBitfieldUpdate(Cctrl *cc, Ast *lhs, int is_assign, AstBinOp op,
         /* File scope has no locals to hoist into; the lvalue there is a
          * plain global, so evaluating it twice is harmless */
         Ast *value = is_assign ? rhs : parseCreateBinaryOp(cc, op, lhs, rhs);
-        return parseBitfieldStore(cc, bf, value);
+        Ast *store = parseBitfieldStore(cc, bf, value);
+        AstBitfieldUpdate *upd = (AstBitfieldUpdate *)malloc(sizeof(AstBitfieldUpdate));
+        upd->unit = bf->unit;
+        upd->op = op;
+        upd->rhs = rhs;
+        upd->is_assign = is_assign;
+        upd->yield_old = yield_old;
+        store->bf_update = upd;
+        return store;
     }
 
     List *seq = listNew();
@@ -1897,7 +1905,15 @@ Ast *parseBitfieldUpdate(Cctrl *cc, Ast *lhs, int is_assign, AstBinOp op,
     listAppend(seq, astDecl(val, astCast(next, ast_int_type)));
     listAppend(seq, parseBitfieldStore(cc, via, val));
     listAppend(seq, yield_old ? old : parseBitfieldTruncate(cc, via, val));
-    return astSeq(seq, astTypeCopy(ast_int_type));
+    Ast *res = astSeq(seq, astTypeCopy(ast_int_type));
+    AstBitfieldUpdate *upd = (AstBitfieldUpdate *)malloc(sizeof(AstBitfieldUpdate));
+    upd->unit = bf->unit;
+    upd->op = op;
+    upd->rhs = rhs;
+    upd->is_assign = is_assign;
+    upd->yield_old = yield_old;
+    res->bf_update = upd;
+    return res;
 }
 
 Ast *parseGetClassField(Cctrl *cc, Ast *cls) {

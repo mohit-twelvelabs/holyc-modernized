@@ -118,6 +118,7 @@ static CliParser parsers[] = {
     {str_lit("-lsp"),       0, CLI_LSP, "-lsp", "Run a Language Server Protocol server over stdio (for editor integration)", &cliParseNop},
     {str_lit("-o"),         1, CLI_OUTPUT_FILENAME, "-o <binary_name>", "Output filename: `-o <name> ./<file>.HC`", &cliParseString},
     {str_lit("-o-"),        0, CLI_TO_STDOUT, "-o-", "Output assembly to stdout, only for use with -S", &cliParseNop},
+    {str_lit("-baptize"),   0, CLI_BAPTIZE, "-baptize", "Convert a C file to HolyC: `hcc -baptize file.c -o file.HC`", &cliParseNop},
     {str_lit("-transpile"), 0, CLI_TRANSPILE, "-transpile", "Transpile the code to C, this is best effort", &cliParseNop},
     {str_lit("--target"),   0, CLI_TARGET, "--target", "Select the target, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` this follows llvm style target triples", &cliParseString},
     {str_lit("--install-dir"), 1, CLI_INSTALL_DIR, "--install-dir <path>", "Override the install prefix (header dir = <path>/include, lib dir = <path>/lib). Defaults to /usr/local.", &cliParseString},
@@ -490,6 +491,7 @@ int cliParseArgs(CliArgs *args, int argc, char **argv) {
             case CLI_LSP:                args->lsp = 1; break;
             case CLI_ASSEMBLE:           args->assemble = 1; break;
             case CLI_TRANSPILE:          args->transpile = 1; break;
+            case CLI_BAPTIZE:            args->baptize = 1; break;
             case CLI_TO_STDOUT:          args->to_stdout = 1; break;
             case CLI_OUTPUT_FILENAME:    args->output_filename = mprintf("%s", value.str); break;
             case CLI_CLIBS:              args->clibs = mprintf("%s", value.str); break;

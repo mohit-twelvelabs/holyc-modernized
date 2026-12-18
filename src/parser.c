@@ -977,6 +977,12 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
 
     if (tag) {
         prev = mapGetLen(env, tag->data, tag->len);
+    } else {
+        /* An anonymous definition is still from somewhere: the C to
+         * HolyC converter defines only the types of the file it reads */
+        tag_line = tok->line;
+        tag_col = tok->col;
+        tag_file = ast_file_hint;
     }
 
     if (prev && prev->fields && cc->tag_depth > 0 &&

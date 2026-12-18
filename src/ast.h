@@ -262,6 +262,8 @@ typedef struct Ast {
      * write the field back, which the parser needs for `=`, `+=` and
      * `++`. NULL everywhere else. */
     struct AstBitfield *bitfield;
+    /* A lowered bitfield write, as written (for hcc -baptize) */
+    struct AstBitfieldUpdate *bf_update;
     union {
         struct {
         /* 8, 16, 32, 64 bit number */
@@ -467,6 +469,17 @@ typedef struct AstBitfield {
     int width;    /* number of bits */
     int issigned;
 } AstBitfield;
+
+/* What a lowered bitfield write was, for printing it back as source
+ * (hcc -baptize): `unit` op= `rhs`, ++/-- when rhs is the literal 1 and
+ * is_assign is 0, yielding the old value when yield_old. */
+typedef struct AstBitfieldUpdate {
+    Ast *unit;
+    AstBinOp op;
+    Ast *rhs;
+    int is_assign;
+    int yield_old;
+} AstBitfieldUpdate;
 
 /* Source line of the token the parser is currently consuming -
  * published by cctrlTokenGet, stamped onto every astNew node so the
