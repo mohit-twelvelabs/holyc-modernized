@@ -10953,10 +10953,24 @@ static void places(void)
   printf("10078 %lld\n", (long long)(-7 / 2));
   printf("10079 %lld\n", (long long)(-7 % 2));
   printf("10080 %llu\n", (unsigned long long)(-7 / 2U));
+  printf("10081 %lu\n", ((unsigned long)3 << 62) >> 1);
+  printf("10082 %lu\n", ((unsigned long)5 - (unsigned long)7) / 2);
+  printf("10083 %d\n", ((unsigned long)1 << 63) > 0);
+  printf("10084 %.1f\n", (double)((unsigned long)1 << 63));
+  printf("10085 %lu\n", (3UL << 62) >> 1);
+  printf("10086 %lu\n", (5UL - 7UL) / 2);
+  printf("10087 %d\n", (1UL << 63) > 0);
+  printf("10088 %.1f\n", (double)(1UL << 63));
+  printf("10089 %d\n", 5 < (1UL << 63) + 5);
+  printf("10090 %lu\n", 100 / ((1UL << 63) + 5));
+  printf("10091 %lu\n", (unsigned long)-1 / 3);
+  printf("10092 %d\n", (unsigned long)-1 > 1);
+  printf("10093 %u\n", (3U << 30) >> 1);
+  printf("10094 %d\n", (1U << 31) > 0);
   sc = 127; sc++; uc = 0; uc--; us = 0; us -= 1;
-  printf("10081 %d %d %d\n", sc, uc, us);
+  printf("10095 %d %d %d\n", sc, uc, us);
   int k = 5; k <<= 28; unsigned m = 1; m <<= 31; m >>= 30;
-  printf("10082 %d %u\n", k, m);
+  printf("10096 %d %u\n", k, m);
 }
 
 int main(void)

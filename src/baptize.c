@@ -813,7 +813,8 @@ static int bapConstVal(Ast *e, s64 *out) {
 static int bapConstFits(s64 v, AstType *t) {
     BapRange r = { v, v };
     if (!t || !bapIsInt(t) || t->is_bool) return 0;
-    if (t->size >= 8) return t->issigned || v >= 0;
+    /* a U64 cast is what makes the next operation unsigned */
+    if (t->size >= 8) return t->issigned;
     return bapRangeIn(r, t);
 }
 
@@ -844,7 +845,7 @@ static AoStr *bapNarrowBinop(Bap *b, Ast *ast, AstType *ct, AoStr *s, int ctx) {
     return bapNarrow(b, t, s);
 }
 
-static AoStr *bapLiteral(Bap *b, Ast *ast) {
+static AoStr *bapLiteral(Bap *b, Ast *ast, int ctx) {
     AstType *t = ast->type;
     b->lvl = LV_POSTFIX;
     if (bapIsFloat(t)) {
@@ -865,11 +866,18 @@ static AoStr *bapLiteral(Bap *b, Ast *ast) {
         return aoStrPrintf("'%c'", (char)v);
     }
     if (t && !t->issigned && t->size == 8) {
-        return aoStrPrintf("0x%llX", (unsigned long long)v);
+        /* HolyC reads any constant as I64: a U64 one needs its cast to
+         * make the operation unsigned, unless only the value counts */
+        AoStr *lit = v >= 0 && v < 65536
+                   ? aoStrPrintf("%lld", (long long)v)
+                   : aoStrPrintf("0x%llX", (unsigned long long)v);
+        if (ctx == BAP_CTX_VALUE || bapStoreSize(ctx)) return lit;
+        return bapCast(b, t, lit, LV_POSTFIX);
     }
     if (v == LLONG_MIN) return aoStrPrintf("0x8000000000000000");
     if (v < 0) return aoStrPrintf("(%lld)", (long long)v);
-    if (t && bapIsInt(t) && t->size == 4 && !t->issigned) {
+    if (t && bapIsInt(t) && t->size == 4 && !t->issigned &&
+        ctx != BAP_CTX_VALUE && !bapStoreSize(ctx)) {
         /* `1u` is U32: it makes the other operand unsigned */
         return bapCast(b, t, aoStrPrintf("%lld", (long long)v), LV_POSTFIX);
     }
@@ -1194,7 +1202,7 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
     }
     switch (ast->kind) {
         case AST_LITERAL:
-            return bapLiteral(b, ast);
+            return bapLiteral(b, ast, ctx);
         case AST_STRING:
             /* sval keeps the literal as written, escapes and all */
             return aoStrPrintf("\"%s\"", ast->sval->data);

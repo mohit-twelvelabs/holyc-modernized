@@ -250,6 +250,16 @@ def main():
         ("%d", "-1 > 0U"), ("%d", "-1L > 0U"), ("%d", "-1 > (unsigned char)0"),
         ("%llu", "(unsigned long long)(-1 % 3U)"), ("%lld", "(long long)(-7 / 2)"),
         ("%lld", "(long long)(-7 % 2)"), ("%llu", "(unsigned long long)(-7 / 2U)"),
+        # a U64 constant's type is what makes the operation unsigned
+        ("%lu", "((unsigned long)3 << 62) >> 1"),
+        ("%lu", "((unsigned long)5 - (unsigned long)7) / 2"),
+        ("%d", "((unsigned long)1 << 63) > 0"),
+        ("%.1f", "(double)((unsigned long)1 << 63)"),
+        ("%lu", "(3UL << 62) >> 1"), ("%lu", "(5UL - 7UL) / 2"),
+        ("%d", "(1UL << 63) > 0"), ("%.1f", "(double)(1UL << 63)"),
+        ("%d", "5 < (1UL << 63) + 5"), ("%lu", "100 / ((1UL << 63) + 5)"),
+        ("%lu", "(unsigned long)-1 / 3"), ("%d", "(unsigned long)-1 > 1"),
+        ("%u", "(3U << 30) >> 1"), ("%d", "(1U << 31) > 0"),
     ]
     for f, e in lines:
         n += 1
@@ -300,9 +310,12 @@ def contexts():
     for ia, ta in enumerate(TYPES):
         for ib, tb in enumerate(TYPES):
             va, vb = edge_values(ta), edge_values(tb)
-            # the edges: -1 (all ones) and the type's largest value
-            pairs = [(va[i], vb[(i * 3 + 1) % len(vb)])
-                     for i in (2, 4) if i < len(va)]
+            # a at its most negative (largest if unsigned) against 7,
+            # which keeps the shifts; then all ones against all ones:
+            # b negative, or with its top bit set
+            a_edge = lo(*ta[1:]) if ta[2] else hi(*ta[1:])
+            pairs = [(a_edge, 7),
+                     (wrap(-1, ta[1], ta[2]), wrap(-1, tb[1], tb[2]))]
             ct = common(ta, tb)
             body = []
             rets = []
