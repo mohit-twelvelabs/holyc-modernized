@@ -1636,6 +1636,30 @@ int lex(Lexer *l, Lexeme *le) {
     return rc;
 }
 
+/* The `-I` search path, shared by every lexer the compiler makes (the
+ * JIT, the REPL and the LSP all spin up their own) */
+#define LEX_MAX_INCLUDE_DIRS 64
+static char *lex_include_dirs[LEX_MAX_INCLUDE_DIRS];
+static int lex_include_dir_count = 0;
+
+void lexAddIncludeDir(char *dir) {
+    if (lex_include_dir_count >= LEX_MAX_INCLUDE_DIRS) {
+        loggerPanic("Too many -I directories, the limit is %d\n",
+                LEX_MAX_INCLUDE_DIRS);
+    }
+    lex_include_dirs[lex_include_dir_count++] = dir;
+}
+
+/* First readable `<dir>/<name>` over the -I directories, or NULL */
+static AoStr *lexSearchIncludeDirs(const char *name) {
+    for (int i = 0; i < lex_include_dir_count; ++i) {
+        AoStr *path = aoStrPrintf("%s/%s", lex_include_dirs[i], name);
+        if (access(path->data, R_OK) == 0) return path;
+        aoStrRelease(path);
+    }
+    return NULL;
+}
+
 void lexInclude(Lexer *l) {
     AoStr *ident, *include_path;
     Lexeme next;
@@ -1648,6 +1672,12 @@ void lexInclude(Lexer *l) {
             aoStrCatPrintf(ident, "%.*s", next.len, next.start);
             lex(l, &next);
         } while (next.i64 != '>');
+        /* `<x>`: the -I directories come first, as in C */
+        include_path = lexSearchIncludeDirs(ident->data);
+        if (include_path) {
+            aoStrRelease(ident);
+            goto push;
+        }
         include_path = aoStrNew();
         aoStrCatPrintf(include_path, "%s/%s",
                 l->builtin_root, ident->data);
@@ -1684,12 +1714,25 @@ void lexInclude(Lexer *l) {
                 include_path = joined;
             }
         }
+        /* `"x"` not beside the including file: try the -I directories */
+        if (include_path->data[0] != '/' &&
+            access(include_path->data, R_OK) != 0)
+        {
+            AoStr *rel = aoStrDupRaw(next.start, next.len);
+            AoStr *found = lexSearchIncludeDirs(rel->data);
+            aoStrRelease(rel);
+            if (found) {
+                aoStrRelease(include_path);
+                include_path = found;
+            }
+        }
     } else {
         lexRaise(l,
                 "Syntax is: #include \"<value>\" got: %s",
                 lexemeToString(&next));
     }
 
+push:
     if (!setHas(l->seen_files,include_path->data)) {
         lexPushFile(l,include_path);
     } else {

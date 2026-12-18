@@ -288,6 +288,7 @@ Lexeme *lexemeSentinal(void);
 void lexSetAsmFlags(Lexer *l);
 void lexUnSetAsmFlags(Lexer *l);
 void lexSetBuiltinRoot(Lexer *l, char *root);
+void lexAddIncludeDir(char *dir);
 void lexInit(Lexer *l, char *source, int flag);
 void lexPushFile(Lexer *l, AoStr *filename);
 /* Push an in-memory buffer as if it were a file (REPL input). `src`

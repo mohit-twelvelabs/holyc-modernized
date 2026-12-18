@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# C ABI interop: hcc objects must link and agree with the system C
+# compiler's objects, in both directions, including structs by value
+# (small, >16 bytes, float-only HFAs) and callbacks.
+#
+#   1. abi probe:  main.c/lib.c split across cc and hcc (plain and -O),
+#                  and built whole by hcc (AOT, -jit, -O); every build
+#                  must print what the all-cc build prints.
+#   2. temple.HC:  HolyC including a C header via -I, linked against
+#                  a cc-built object.
+#
+#   ./src/tests/interop/run.sh          (HCC=, CC= override)
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
+HCC="${HCC:-$ROOT/hcc}"
+CC="${CC:-cc}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+PREFIX="$ROOT/build/test-prefix"
+mkdir -p "$PREFIX/include/hcc-c" "$PREFIX/lib" "$ROOT/build/test-lib"
+cp "$ROOT/src/holyc-lib/tos.HH" "$PREFIX/include/tos.HH"
+cp "$ROOT"/src/holyc-lib/c/*.h "$PREFIX/include/hcc-c/"
+if ! (cd "$ROOT/build/test-lib" &&
+      "$HCC" -fPIC -lib tos --install-dir="$PREFIX" \
+             "$ROOT/src/holyc-lib/all.HC") >"$TMP/libtos.log" 2>&1; then
+    echo "error: failed to build libtos" >&2; cat "$TMP/libtos.log" >&2; exit 1
+fi
+H="$HCC --install-dir=$PREFIX"
+LINK="-L$PREFIX/lib -ltos -lm"
+
+pass=0; fail=0
+check() { # name want got
+    if [ -f "$3" ] && diff -q "$2" "$3" >/dev/null; then
+        pass=$((pass+1))
+    else
+        fail=$((fail+1)); echo "FAIL $1"
+        [ -f "$3" ] && diff "$2" "$3" | head -10
+    fi
+}
+
+cd "$TMP"
+# 1. struct-by-value / callback probe
+"$CC" -w "$HERE/main.c" "$HERE/lib.c" -o ref && ./ref > want
+"$CC" -w -c "$HERE/main.c" -o main_cc.o
+"$CC" -w -c "$HERE/lib.c" -o lib_cc.o
+for opt in "" "-O"; do
+    tag="hcc${opt}"
+    $H $opt -c "$HERE/main.c" -o "main_$tag.o" 2>"$tag.err" &&
+    $H $opt -c "$HERE/lib.c"  -o "lib_$tag.o" 2>>"$tag.err" || cat "$tag.err"
+    "$CC" "main_$tag.o" lib_cc.o $LINK -o "m1$tag" 2>/dev/null && "./m1$tag" > "got1$tag"
+    check "abi: $tag main + cc lib" want "got1$tag"
+    "$CC" main_cc.o "lib_$tag.o" $LINK -o "m2$tag" 2>/dev/null && "./m2$tag" > "got2$tag"
+    check "abi: cc main + $tag lib" want "got2$tag"
+done
+{ echo '#include <stdio.h>'; cat "$HERE/abi.h";
+  grep -hv '#include' "$HERE/lib.c" "$HERE/main.c"; } > whole.c
+$H whole.c -o whole 2>/dev/null && ./whole > got_aot;  check "abi: hcc whole AOT" want got_aot
+$H -O whole.c -o wholeO 2>/dev/null && ./wholeO > got_O; check "abi: hcc whole -O" want got_O
+$H -jit whole.c > got_jit 2>/dev/null;                  check "abi: hcc whole -jit" want got_jit
+
+# 2. HolyC + C header via -I
+"$CC" -w -c "$HERE/temple.c" -I"$HERE" -o temple_cc.o
+for opt in "" "-O"; do
+    $H $opt -I "$HERE/inc" -c "$HERE/temple.HC" -o "temple_hc$opt.o" 2>"t$opt.err" || cat "t$opt.err"
+    "$CC" "temple_hc$opt.o" temple_cc.o $LINK -o "temple$opt" 2>/dev/null &&
+        "./temple$opt" > "got_temple$opt"
+    check "temple.HC ${opt:-plain} via -I" "$HERE/temple.expected" "got_temple$opt"
+done
+
+if [ $fail -eq 0 ]; then
+    printf "interop: \033[0;32m%d passed\033[0m, 0 failed\n" $pass
+else
+    printf "interop: %d passed, \033[0;31m%d failed\033[0m\n" $pass $fail; exit 1
+fi

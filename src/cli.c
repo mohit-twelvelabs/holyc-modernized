@@ -122,6 +122,7 @@ static CliParser parsers[] = {
     {str_lit("--target"),   0, CLI_TARGET, "--target", "Select the target, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` this follows llvm style target triples", &cliParseString},
     {str_lit("--install-dir"), 1, CLI_INSTALL_DIR, "--install-dir <path>", "Override the install prefix (header dir = <path>/include, lib dir = <path>/lib). Defaults to /usr/local.", &cliParseString},
     {str_lit("-D"),         0, CLI_DEFINES_LIST, "-D<VAR>", "Set a compiler #define (does not accept a value)", &cliParseDefine},
+    {str_lit("-I"),         0, CLI_INCLUDE_DIR, "-I<dir>", "Add a directory to the #include search path (`-Idir` or `-I dir`)", &cliParseDefine},
     {str_lit("--dump-ir"),  0, CLI_DUMP_IR, "--dump-ir", "Dump ir to stdout" , &cliParseNop},
     {str_lit("--mem-stats"),  0, CLI_MEM_STATS, "--mem-stats", "Stats about memory usage when compiling" , &cliParseNop},
     {str_lit("--version"),  0, CLI_VERSION, "--version", "Print the version of the compiler", &cliParseNop},
@@ -316,6 +317,8 @@ CliParser *cliParserFind(char *arg, u64 arg_len) {
                 return parser;
             } else if (!strncmp("-D", arg, 2) && !strncmp("-D", parser->optname, 2)) {
                 return parser;
+            } else if (!strncmp("-I", arg, 2) && !strncmp("-I", parser->optname, 2)) {
+                return parser;
             }
         }
     }
@@ -498,6 +501,22 @@ int cliParseArgs(CliArgs *args, int argc, char **argv) {
                 listAppend(args->defines_list, mprintf("%s", value.str));
                 break;
             }
+            case CLI_INCLUDE_DIR: {
+                char *dir = value.str;
+                if (*dir == '\0') {
+                    /* `-I dir`: the directory is the next argument */
+                    if (!next_arg) {
+                        cliPanic("Unexpected end of input - expected `-I <dir>`\n");
+                    }
+                    dir = mprintf("%s", next_arg);
+                    i++;
+                }
+                if (args->include_dirs == NULL) {
+                    args->include_dirs = listNew();
+                }
+                listAppend(args->include_dirs, dir);
+                break;
+            }
             case CLI_TARGET: {
                 u64 target_map_len = sizeof(target_map) / sizeof(target_map[0]);
 
@@ -559,6 +578,7 @@ void cliArgsInit(CliArgs *args) {
     memset(args,0,sizeof(CliArgs));
     args->clibs = "";
     args->defines_list = NULL;
+    args->include_dirs = NULL;
     args->object_files = NULL;
     args->shared_object_files = NULL;
     args->argv = listNew();

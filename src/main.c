@@ -466,6 +466,12 @@ int main(int argc, char **argv) {
         cctrlSetCommandLineDefines(cc,args.defines_list);
     }
 
+    if (args.include_dirs) {
+        listForEach(args.include_dirs) {
+            lexAddIncludeDir((char *)it->value);
+        }
+    }
+
     if (args.repl) {
 #ifdef HCC_ENABLE_JIT
         int rc = replRun(cc, &args);

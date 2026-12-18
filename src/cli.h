@@ -31,6 +31,7 @@ enum CliArgType {
     CLI_CFG_CREATE_SVG,
     CLI_CLIBS,
     CLI_DEFINES_LIST,
+    CLI_INCLUDE_DIR,
     CLI_DUMP_IR,
     CLI_EMIT_DYLIB,
     CLI_EMIT_OBJECT,
@@ -112,6 +113,7 @@ typedef struct CliArgs {
     int is_cross_compile;
     enum CliTarget target;
     List *defines_list;
+    List *include_dirs;
     List *object_files;
     List *shared_object_files;
     int argc;
