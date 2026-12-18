@@ -175,6 +175,7 @@ static int bapIsAggregate(AstType *t) {
 }
 
 static const char *bapIntName(AstType *t) {
+    if (t->is_bool) return "Bool";
     switch (t->size) {
         case 1: return t->issigned ? "I8" : "U8";
         case 2: return t->issigned ? "I16" : "U16";
@@ -470,6 +471,13 @@ static AoStr *bapCast(Bap *b, AstType *t, AoStr *s, int lvl) {
     return aoStrPrintf("(%s)%s", bapTypeStr(b, t)->data, in->data);
 }
 
+/* C's conversion to `_Bool`: HolyC's Bool keeps any value, so `!!` */
+static AoStr *bapToBool(Bap *b, AoStr *s) {
+    AoStr *in = bapAt(s, b->lvl, LV_UNARY);
+    b->lvl = LV_UNARY;
+    return aoStrPrintf("!!%s", in->data);
+}
+
 /* Does converting a `from` to a `to` change what HolyC's 64-bit
  * register holds? */
 static int bapNeedsConvert(AstType *to, AstType *from) {
@@ -491,8 +499,17 @@ static int bapNeedsConvert(AstType *to, AstType *from) {
 }
 
 /* `e` converted to `to` as C would convert it */
+static AoStr *bapToBool(Bap *b, AoStr *s);
+
 static AoStr *bapCastTo(Bap *b, AstType *to, Ast *e) {
     AoStr *s = bapExpr(b, e);
+    if (to && to->is_bool && e->type && !e->type->is_bool) {
+        if (e->kind == AST_LITERAL && bapIsInt(e->type)) {
+            b->lvl = LV_POSTFIX;
+            return aoStrPrintf("%d", e->i64 != 0);
+        }
+        return bapToBool(b, s);
+    }
     if (!bapNeedsConvert(to, e->type)) return s;
     if (e->kind == AST_LITERAL && bapIsInt(to) && bapIsInt(e->type)) {
         /* a constant that fits needs no cast */
@@ -626,6 +643,24 @@ static AoStr *bapBinop(Bap *b, Ast *ast) {
     const char *ops = astBinOpKindToString(op);
     Ast *l = ast->left, *r = ast->right;
     AstType *lt = l->type, *rt = r->type;
+
+    if (bapIsAssign(op) && op != AST_BIN_OP_ASSIGN && lt && lt->is_bool) {
+        /* C: `b op= r` is `b = (_Bool)(b op r)` */
+        if (l->kind != AST_LVAR && l->kind != AST_GVAR) {
+            bapFail(b, b->line, "compound assignment to a bool that is "
+                    "not a plain variable");
+        }
+        AoStr *ls = bapOperand(b, l, LV_UNARY);
+        AoStr *rs = bapOperand(b, r, LV_UNARY);
+        const char *full = ops;
+        size_t n = strlen(full);
+        AoStr *calc = aoStrPrintf("%s %.*s %s", ls->data, (int)(n - 1), full,
+                                  rs->data);
+        b->lvl = LV_BINARY;
+        AoStr *v = bapToBool(b, aoStrPrintf("(%s)", calc->data));
+        b->lvl = LV_BINARY;
+        return aoStrPrintf("%s = %s", ls->data, v->data);
+    }
 
     if (bapIsAssign(op)) {
         AoStr *ls = bapOperand(b, l, LV_UNARY);
@@ -863,6 +898,10 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
         case AST_CAST:
             if (ast->type && ast->type->kind == AST_TYPE_VOID) {
                 return bapExpr(b, ast->operand);
+            }
+            if (ast->type && ast->type->is_bool && ast->operand->type &&
+                !ast->operand->type->is_bool) {
+                return bapToBool(b, bapExpr(b, ast->operand));
             }
             {
                 AoStr *x = bapExpr(b, ast->operand);

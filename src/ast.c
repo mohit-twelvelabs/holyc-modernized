@@ -193,6 +193,7 @@ AstType *ast_i8_type = &(AstType){ .kind = AST_TYPE_CHAR, .size = 1, .has_var_ar
 AstType *ast_i16_type = &(AstType){.kind = AST_TYPE_INT, .size = 2, .has_var_args = 0, .ptr = NULL,.issigned=1};
 AstType *ast_u16_type = &(AstType){.kind = AST_TYPE_INT, .size = 2, .has_var_args = 0, .ptr = NULL,.issigned=0};
 AstType *ast_i32_type = &(AstType){.kind = AST_TYPE_INT, .size = 4, .has_var_args = 0, .ptr = NULL,.issigned=1};
+AstType *ast_c_bool_type = &(AstType){.kind = AST_TYPE_CHAR, .size = 1, .issigned = 0, .is_bool = 1};
 AstType *ast_u32_type = &(AstType){.kind = AST_TYPE_INT, .size = 4, .has_var_args = 0, .ptr = NULL,.issigned=0};
 AstType *ast_int_type = &(AstType){.kind = AST_TYPE_INT, .size = 8, .has_var_args = 0, .ptr = NULL,.issigned=1};
 AstType *ast_uint_type = &(AstType){.kind = AST_TYPE_INT, .size = 8, .has_var_args = 0, .ptr = NULL,.issigned=0};

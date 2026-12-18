@@ -527,6 +527,8 @@ void assertUniqueSwitchCaseLabels(Cctrl *cc, Vec *case_vector, Ast *case_) {
 }
 
 void typeCheckWarn(Cctrl *cc, s64 op, Ast *expected, Ast *actual) {
+    /* C: any scalar converts to `_Bool` */
+    if (expected->type && expected->type->is_bool) return;
     AoStr *expected_type = astTypeToColorAoStr(expected->type);
     AoStr *actual_type = astTypeToColorAoStr(actual->type);
 

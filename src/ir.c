@@ -1170,6 +1170,22 @@ static IrValue *irLowerCast(IrCtx *ctx,
     int from_float =  astIsFloatType(from_type);
     int to_float = astIsFloatType(to_type);
 
+    /* C's `_Bool`: any nonzero value is 1 */
+    if (to_type->is_bool && !from_type->is_bool &&
+        (from_int || from_float)) {
+        IrValue *dst = irTmp(IR_TYPE_I8, 1);
+        if (from_float) {
+            IrInstr *c = irInstrNew(IR_FCMP, dst, src,
+                                    irConstFloat(irConvertType(from_type), 0.0));
+            c->extra.cmp_kind = IR_CMP_NE;
+            irBlockAddInstr(ctx, c);
+        } else {
+            irBlockAddInstr(ctx, irICmp(dst, IR_CMP_NE, src,
+                                        irConstInt(src->type, 0)));
+        }
+        return dst;
+    }
+
     if (from_int && to_float) {
         /* HolyC variadic-slot cast `argv[i](F64)`: the source's type
          * carries `has_var_args=1` (the parser tags the argv element
@@ -1505,6 +1521,14 @@ static IrValue *irLowerAssign(IrCtx *ctx, Ast *ast) {
     {
         new_val = irLowerCast(ctx, new_val, ast->right->type, tgt.type);
     }
+    /* C `_Bool` target: nonzero is 1. A compound result is an int */
+    if (tgt.type && tgt.type->is_bool) {
+        AstType *from = astIsBinOpKind(ast, AST_BIN_OP_ASSIGN)
+                      ? ast->right->type : ast_int_type;
+        if (from && !from->is_bool) {
+            new_val = irLowerCast(ctx, new_val, from, tgt.type);
+        }
+    }
     new_val = irNarrowToTargetWidth(ctx, new_val, tgt.type);
     new_val = irWidenToTargetWidth(ctx, new_val, ast->right->type, tgt.type);
     new_val = irConvertFloatToTargetWidth(ctx, new_val, tgt.type);
@@ -1691,6 +1715,9 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
             } else {
                 IrValue *val = irExpr(ctx, item);
                 AstType *cty = fld ? fld : item->type;
+                if (cty && cty->is_bool && item->type && !item->type->is_bool) {
+                    val = irLowerCast(ctx, val, item->type, cty);
+                }
                 val = irConvertFloatToTargetWidth(ctx, val, cty);
                 val = irNarrowToTargetWidth(ctx, val, cty);
                 IrValue *field = irTmp(IR_TYPE_PTR, 8);
@@ -1761,6 +1788,10 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
         IrValue *val = irExpr(ctx, item);
         AstType *narrow_ty = (parent_is_array && elem_ty)
                              ? elem_ty : item->type;
+        if (narrow_ty && narrow_ty->is_bool && item->type &&
+            !item->type->is_bool) {
+            val = irLowerCast(ctx, val, item->type, narrow_ty);
+        }
         val = irNarrowToTargetWidth(ctx, val, narrow_ty);
         IrValue *field = irTmp(IR_TYPE_PTR, 8);
         IrValue *off = irConstInt(IR_TYPE_I64, offset_bytes);
@@ -2804,7 +2835,8 @@ static IrValue *irCoerceInit(IrCtx *ctx, IrValue *iv,
                              AstType *from, AstType *to)
 {
     if ((astIsFloatType(from) && astIsIntType(to)) ||
-        (astIsIntType(from) && astIsFloatType(to)))
+        (astIsIntType(from) && astIsFloatType(to)) ||
+        (to && to->is_bool && from && !from->is_bool))
     {
         iv = irLowerCast(ctx, iv, from, to);
     }

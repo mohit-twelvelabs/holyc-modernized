@@ -145,6 +145,17 @@ static Ast *parseFoldInitElement(Ast *init, AstType *dst) {
     if (init->kind == AST_STRING || init->kind == AST_ARRAY_INIT) {
         return init;
     }
+    if (dst->is_bool && init->type && !init->type->is_bool) {
+        /* C `_Bool`: nonzero is 1 */
+        int ok = 1;
+        int nz;
+        if (astIsFloatType(init->type)) nz = evalFloatExprOrErr(init, &ok) != 0;
+        else nz = evalIntConstExprOrErr(init, &ok) != 0;
+        if (!ok) return astCast(init, dst);
+        Ast *lit = astI64Type(nz);
+        lit->type = astTypeCopy(dst);
+        return lit;
+    }
     if (astIsIntType(dst)) {
         int ok = 1;
         s64 v = evalIntConstExprOrErr(init, &ok);
@@ -1925,7 +1936,8 @@ Ast *parseReturnStatement(Cctrl *cc) {
     /* An int and a float come back in different registers. */
     if (retval && retval->type &&
         ((astIsFloatType(retval->type) && astIsIntType(cc->tmp_rettype)) ||
-         (astIsIntType(retval->type) && astIsFloatType(cc->tmp_rettype))))
+         (astIsIntType(retval->type) && astIsFloatType(cc->tmp_rettype)) ||
+         (cc->tmp_rettype->is_bool && !retval->type->is_bool)))
     {
         retval = astCast(retval,cc->tmp_rettype);
     }

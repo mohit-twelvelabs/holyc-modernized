@@ -206,6 +206,9 @@ typedef struct AstType {
     /* Class or union: its anonymous struct/union members, whose fields
      * `fields` holds flattened. Vec of AstType *; NULL when none. */
     struct Vec *anon_members;
+    /* C's `_Bool`: converting to it gives 0 or 1. HolyC's Bool is a
+     * plain byte */
+    u8 is_bool;
 } AstType;
 
 /* An unnamed bitfield, declared just before the field `before` (NULL:
@@ -523,6 +526,7 @@ extern AstType *ast_i16_type;
 extern AstType *ast_u16_type;
 extern AstType *ast_i32_type;
 extern AstType *ast_u32_type;
+extern AstType *ast_c_bool_type;
 extern Ast *placeholder_arg;
 extern Ast *ast_loop_sentinal;
 extern Ast *ast_forever_sentinal;

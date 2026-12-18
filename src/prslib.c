@@ -1171,7 +1171,8 @@ static void parseCoerceArgs(Ast *def, Vec *argv) {
         int want_int   = astIsIntType(type);
         int got_float  = astIsFloatType(arg->type);
         int got_int    = astIsIntType(arg->type);
-        if ((want_float && got_int) || (want_int && got_float)) {
+        if ((want_float && got_int) || (want_int && got_float) ||
+            (type->is_bool && !arg->type->is_bool)) {
             argv->entries[i] = astCast(arg, type);
         } else if (want_float && got_float &&
                    type->size != arg->type->size) {

@@ -1537,6 +1537,10 @@ AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
  * free for the program's own names - is never the builtin */
 AstType *cctrlGetTypeOfToken(Cctrl *cc, Lexeme *tok) {
     if (!tok) return NULL;
+    if (tok->tk_type == TK_KEYWORD && tok->i64 == KW_BOOL &&
+        (tok->pp_flags & LEXEME_FROM_C) && cc->symbol_table) {
+        return ast_c_bool_type;
+    }
     return cctrlGetKeyWordInternal(cc, tok->start, tok->len,
                                    tok->tk_type != TK_IDENT);
 }
