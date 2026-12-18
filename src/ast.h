@@ -188,6 +188,11 @@ typedef struct AstType {
     /* Function */
     AstType *rettype;
     Vec *params;
+
+    /* Class field declared `T name : width`: `width` bits starting at
+     * bit `bit_offset` of the T-sized unit at `offset`. 0 = not one. */
+    int bit_width;
+    int bit_offset;
 } AstType;
 
 
@@ -230,6 +235,8 @@ typedef struct AsmFragment {
     AoStr *text;   /* ASM_FRAG_TEXT */
     Ast *lvar;     /* ASM_FRAG_LVAR_REF: must point to an AST_LVAR */
 } AsmFragment;
+struct AstBitfield;
+
 typedef struct Ast {
     AstKind kind;
     u64 flags;
@@ -243,6 +250,10 @@ typedef struct Ast {
     /* Which file (cctrlLookUpFile) - 0 = unknown. */
     u32 file_id;
     s64 deref_symbol;
+    /* Set on the expression a bitfield read lowers to; it says how to
+     * write the field back, which the parser needs for `=`, `+=` and
+     * `++`. NULL everywhere else. */
+    struct AstBitfield *bitfield;
     union {
         struct {
         /* 8, 16, 32, 64 bit number */
@@ -441,6 +452,13 @@ typedef struct Ast {
         };
     };
 } Ast;
+
+typedef struct AstBitfield {
+    Ast *unit;    /* the T-sized storage unit, an lvalue */
+    int offset;   /* first bit */
+    int width;    /* number of bits */
+    int issigned;
+} AstBitfield;
 
 /* Source line of the token the parser is currently consuming -
  * published by cctrlTokenGet, stamped onto every astNew node so the

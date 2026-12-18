@@ -477,6 +477,7 @@ s64 evalIntConstExpr(Ast *ast) {
 }
 
 int assertLValue(Ast *ast) {
+    if (ast->bitfield) return 1;
     switch (ast->kind) {
         case AST_LVAR:
         case AST_GVAR:

@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1376,6 +1377,78 @@ Ast *parseSubscriptExpr(Cctrl *cc, Ast *ast) {
     return astUnaryOperator(binop->type->ptr, AST_UN_OP_DEREF, binop);
 }
 
+/* ---- Bitfields ----
+ * `s.f` for a field declared `T f : w` reads the T-sized unit holding it
+ * and extracts the bits; writing one is a read-modify-write of the unit.
+ * Both are plain shifts and masks built here, so nothing after the
+ * parser knows bitfields exist. */
+static Ast *parseBitLit(u64 v) {
+    Ast *lit = astI64Type((s64)v);
+    if (v > (u64)INT64_MAX) lit->type = ast_uint_type;
+    return lit;
+}
+
+static u64 parseBitMask(int width) {
+    return width >= 64 ? ~0ULL : ((1ULL << width) - 1);
+}
+
+static Ast *parseBitfieldRead(Cctrl *cc, AstBitfield *bf) {
+    Ast *v;
+    if (bf->issigned) {
+        /* Shift the field to the top, then arithmetic-shift it back
+         * down so its sign bit spreads */
+        v = astCast(bf->unit, ast_int_type);
+        int up = 64 - bf->offset - bf->width;
+        if (up) v = parseCreateBinaryOp(cc, AST_BIN_OP_SHL, v, parseBitLit(up));
+        if (bf->width < 64) {
+            v = parseCreateBinaryOp(cc, AST_BIN_OP_SHR, v,
+                                    parseBitLit(64 - bf->width));
+        }
+    } else {
+        v = astCast(bf->unit, ast_uint_type);
+        if (bf->offset) {
+            v = parseCreateBinaryOp(cc, AST_BIN_OP_SHR, v, parseBitLit(bf->offset));
+        }
+        v = parseCreateBinaryOp(cc, AST_BIN_OP_BIT_AND, v,
+                                parseBitLit(parseBitMask(bf->width)));
+        v = astCast(v, ast_int_type);
+    }
+    v->bitfield = bf;
+    return v;
+}
+
+/* `unit = (unit & ~(mask << off)) | ((value & mask) << off)`. Its value
+ * is the whole unit rather than the field: fine as a statement, which
+ * is how bitfield assignments are written. The unit's address is
+ * worked out twice, so `p++->f = 1` would step p twice. */
+Ast *parseBitfieldWrite(Cctrl *cc, Ast *lhs, Ast *value) {
+    AstBitfield *bf = lhs->bitfield;
+    u64 mask = parseBitMask(bf->width);
+    u64 keep = ~(mask << bf->offset);
+    if (bf->width >= 64) keep = 0;
+    Ast *old = parseCreateBinaryOp(cc, AST_BIN_OP_BIT_AND,
+                                   astCast(bf->unit, ast_uint_type),
+                                   parseBitLit(keep));
+    Ast *bits = parseCreateBinaryOp(cc, AST_BIN_OP_BIT_AND,
+                                    astCast(value, ast_uint_type),
+                                    parseBitLit(mask));
+    if (bf->offset) {
+        bits = parseCreateBinaryOp(cc, AST_BIN_OP_SHL, bits,
+                                   parseBitLit(bf->offset));
+    }
+    Ast *merged = parseCreateBinaryOp(cc, AST_BIN_OP_BIT_OR, old, bits);
+    return parseCreateBinaryOp(cc, AST_BIN_OP_ASSIGN, bf->unit,
+                               astCast(merged, bf->unit->type));
+}
+
+/* `s.f++`, `--s.f` and friends: `s.f = s.f +/- 1` */
+Ast *parseBitfieldIncDec(Cctrl *cc, Ast *lhs, AstUnOp op) {
+    AstBinOp bop = (op == AST_UN_OP_PRE_INC || op == AST_UN_OP_POST_INC)
+                   ? AST_BIN_OP_ADD : AST_BIN_OP_SUB;
+    Ast *next = parseCreateBinaryOp(cc, bop, lhs, astI64Type(1));
+    return parseBitfieldWrite(cc, lhs, next);
+}
+
 Ast *parseGetClassField(Cctrl *cc, Ast *cls) {
     AstType *type;
     if (!parseIsClassOrUnion(cls->type->kind)) {
@@ -1418,6 +1491,18 @@ Ast *parseGetClassField(Cctrl *cc, Ast *cls) {
     }
 
     AoStr *field_name = aoStrDupRaw(tok->start, tok->len);
+    if (field->bit_width > 0) {
+        /* Refer to the whole storage unit, then pick the bits out */
+        AstType *unit_type = astTypeCopy(field);
+        unit_type->bit_width = 0;
+        unit_type->bit_offset = 0;
+        AstBitfield *bf = (AstBitfield *)malloc(sizeof(AstBitfield));
+        bf->unit = astClassRef(unit_type, cls, aoStrMove(field_name));
+        bf->offset = field->bit_offset;
+        bf->width = field->bit_width;
+        bf->issigned = field->issigned;
+        return parseBitfieldRead(cc, bf);
+    }
     Ast *class_ref = astClassRef(field, cls, aoStrMove(field_name));
     return class_ref;
 }
@@ -1594,6 +1679,10 @@ Ast *parseExpr(Cctrl *cc, int prec) {
                 /* This should be impossible to hit as we've already pre-validated */
                 loggerPanic("Invalid token for unary operator; %c\n", (char)tok->i64);
             }
+            if (LHS->bitfield) {
+                LHS = parseBitfieldIncDec(cc, LHS, op);
+                continue;
+            }
             LHS = astUnaryOperator(LHS->type, op, LHS);
             continue;
         }
@@ -1656,6 +1745,14 @@ Ast *parseExpr(Cctrl *cc, int prec) {
                                  lexemeTypeToString(peek->tk_type),
                                  peek->len, 
                                  peek->start);
+        }
+
+        if (LHS->bitfield && (tok->i64 == '=' || compound_assign)) {
+            Ast *value = compound_assign
+                ? parseCreateBinaryOp(cc, deconstructed_compound_op, LHS, RHS)
+                : RHS;
+            LHS = parseBitfieldWrite(cc, LHS, value);
+            continue;
         }
 
         /* This de-sugars the compound assign which I think is okay */
@@ -1847,6 +1944,10 @@ Ast *parsePostFixExpr(Cctrl *cc) {
                 cctrlRaiseException(cc,"Expected an L-Value however got a %s - `%s`",
                         astKindToHumanReadable(ast), ast_str);
             }
+            if (ast->bitfield) {
+                return parseBitfieldIncDec(cc, ast, tok->i64 == TK_PLUS_PLUS
+                        ? AST_UN_OP_POST_INC : AST_UN_OP_POST_DEC);
+            }
             if (tok->i64 == TK_PLUS_PLUS) {
                 return astUnaryOperator(ast->type,AST_UN_OP_POST_INC,ast);
             } else {
@@ -1908,7 +2009,10 @@ Ast *parseUnaryExpr(Cctrl *cc) {
             if (tokenPunctIs(cctrlTokenPeek(cc), '{')) {
                 return parseCompoundLiteral(cc, type);
             }
-            Ast *operand = parseUnaryExpr(cc);
+            /* The whole postfix chain binds first: `(int)a[2].f` casts
+             * `a[2].f`, not `a`. Priority 3 stops before any binary
+             * operator, the same cut the prefix operators use. */
+            Ast *operand = parseExpr(cc, 4);
             if (!operand) {
                 cctrlRaiseException(cc, "Expected an expression after the cast to `%s`",
                         astTypeToString(type));
@@ -1998,6 +2102,15 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                         break;
                     }
                 }
+            }
+        }
+
+        if (operand && operand->bitfield) {
+            if (unary_op == AST_UN_OP_ADDR_OF) {
+                cctrlRaiseException(cc, "Cannot take the address of a bitfield");
+            }
+            if (unary_op == AST_UN_OP_PRE_INC || unary_op == AST_UN_OP_PRE_DEC) {
+                return parseBitfieldIncDec(cc, operand, unary_op);
             }
         }
 

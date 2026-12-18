@@ -299,6 +299,80 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
         }
     }
 
+    if (is_class && type->kind == AST_TYPE_CLASS) {
+        /* Bitfields whose storage overlaps become ONE item, built from
+         * all their values and stored through the widest of them that
+         * starts where the group starts; the rest are gaps. Storing
+         * each through its own unit would overwrite its neighbours'
+         * bits. (`unsigned char f:1; unsigned big:31;` share a word.) */
+        u64 nf = (u64)nfields;
+        u64 i = 0;
+        while (i < nf && i < slots->size) {
+            AstType *fi = astClassFieldAt(type, (int)i);
+            if (!fi || fi->bit_width <= 0) { i++; continue; }
+            int lo = fi->offset, hi = fi->offset + fi->size;
+            u64 end = i + 1;
+            while (end < nf) {
+                AstType *fe = astClassFieldAt(type, (int)end);
+                if (!fe || fe->bit_width <= 0 || fe->offset >= hi) break;
+                if (fe->offset < lo) lo = fe->offset;
+                if (fe->offset + fe->size > hi) hi = fe->offset + fe->size;
+                end++;
+            }
+            u64 lead = i;
+            for (u64 k = i; k < end; ++k) {
+                AstType *fk = astClassFieldAt(type, (int)k);
+                AstType *fl = astClassFieldAt(type, (int)lead);
+                if (fk->offset == lo &&
+                    (fl->offset != lo || fk->size > fl->size)) lead = k;
+            }
+            AstType *fl = astClassFieldAt(type, (int)lead);
+            if (fl->offset != lo || fl->offset + fl->size < hi) {
+                cctrlRaiseException(cc,
+                        "Cannot initialise bitfields that straddle units of "
+                        "different sizes; assign them instead");
+            }
+
+            Ast *acc = NULL;
+            u64 folded = 0;
+            for (u64 k = i; k < end && k < slots->size; ++k) {
+                AstType *fk = astClassFieldAt(type, (int)k);
+                Ast *v = slots->entries[k];
+                slots->entries[k] = NULL;
+                if (!v || (v->flags & AST_FLAG_INIT_GAP)) continue;
+                u64 mask = fk->bit_width >= 64 ? ~0ULL
+                                               : ((1ULL << fk->bit_width) - 1);
+                int shift = fk->bit_offset + 8 * (fk->offset - lo);
+                int ok = 1;
+                s64 cv = evalIntConstExprOrErr(v, &ok);
+                if (ok) {
+                    folded |= ((u64)cv & mask) << shift;
+                } else {
+                    Ast *bits = parseCreateBinaryOp(cc, AST_BIN_OP_BIT_AND,
+                            astCast(v, ast_uint_type), astI64Type((s64)mask));
+                    if (shift) {
+                        bits = parseCreateBinaryOp(cc, AST_BIN_OP_SHL, bits,
+                                astI64Type(shift));
+                    }
+                    acc = acc ? parseCreateBinaryOp(cc, AST_BIN_OP_BIT_OR, acc, bits)
+                              : bits;
+                }
+            }
+            AstType *unit = astTypeCopy(fl);
+            unit->bit_width = 0;
+            unit->bit_offset = 0;
+            Ast *merged = parseFoldInitElement(astI64Type((s64)folded), unit);
+            if (acc) {
+                acc = parseCreateBinaryOp(cc, AST_BIN_OP_BIT_OR, acc,
+                                          astI64Type((s64)folded));
+                merged = astCast(acc, unit);
+            }
+            while (slots->size <= lead) vecPush(slots, NULL);
+            slots->entries[lead] = merged;
+            i = end;
+        }
+    }
+
     initlist = listNew();
     for (u64 i = 0; i < slots->size; ++i) {
         Ast *item = slots->entries[i];
@@ -340,13 +414,38 @@ void parseFlattenAnnonymous(AstType *anon,
 typedef struct ClsField {
     AstType *type;
     AoStr *field_name;
+    /* `T name : n` - n bits; -1 for an ordinary field. `T : 0` is a
+     * 0 here: no field, but the next bitfield starts a new unit. */
+    int bit_width;
 } ClsField;
 
 ClsField *clsFieldNew(AstType *type, AoStr *field_name) {
     ClsField *f = (ClsField *)malloc(sizeof(ClsField));
     f->type = type;
     f->field_name = field_name;
+    f->bit_width = -1;
     return f;
+}
+
+/* After a field's name: `: width` makes it a bitfield */
+static int parseBitfieldWidth(Cctrl *cc, AstType *type) {
+    if (!tokenPunctIs(cctrlTokenPeek(cc), ':')) return -1;
+    cctrlTokenGet(cc);
+    int ok = 1;
+    Ast *expr = parseExpr(cc, 16);
+    s64 width = expr ? evalIntConstExprOrErr(expr, &ok) : -1;
+    if (!ok || width < 0) {
+        cctrlRaiseException(cc, "A bitfield width must be a constant >= 0");
+    }
+    if (!astIsIntType(type)) {
+        cctrlRaiseException(cc, "A bitfield must have an integer type, not %s",
+                astTypeToString(type));
+    }
+    if (width > type->size * 8) {
+        cctrlRaiseException(cc, "Bitfield of %ld bits is wider than its %s",
+                (long)width, astTypeToString(type));
+    }
+    return (int)width;
 }
 
 List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
@@ -431,6 +530,17 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
 
         while (1) {
             next_type = parsePointerType(cc,base_type);
+            if (tokenPunctIs(cctrlTokenPeek(cc), ':')) {
+                /* `int : 3;` - padding bits with no name */
+                field_type = astMakeClassField(next_type, 0);
+                ClsField *pad = clsFieldNew(field_type, NULL);
+                pad->bit_width = parseBitfieldWidth(cc, next_type);
+                listAppend(fields_list, pad);
+                tok = cctrlTokenGet(cc);
+                if (tokenPunctIs(tok, ',')) continue;
+                if (tokenPunctIs(tok, ';')) break;
+                cctrlRaiseException(cc, "Expected `;` after a bitfield");
+            }
             tok_name = cctrlTokenGet(cc);
             if (!tok_name) {
                 cctrlRaiseException(cc, "<type> <variable_name | (> expected got NULL while parsing class %s",
@@ -462,7 +572,15 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
             /* The list is here to ease calculating the offset of the class 
              * fields as they have been defined by the programmer... Hashing 
              * loses the ordering.*/
-            listAppend(fields_list,clsFieldNew(field_type,field_name));
+            ClsField *cls_field = clsFieldNew(field_type,field_name);
+            cls_field->bit_width = parseBitfieldWidth(cc, next_type);
+            if (cls_field->bit_width == 0) {
+                cctrlRaiseException(cc, "A named bitfield cannot have width 0");
+            }
+            if (cls_field->bit_width > 0) {
+                field_type->bit_width = cls_field->bit_width;
+            }
+            listAppend(fields_list,cls_field);
 
             tok = cctrlTokenGet(cc);
             if (tokenPunctIs(tok, ',')) {
@@ -579,11 +697,38 @@ Map *parseClassOffsets(Cctrl *cc,
         return fields_dict;
     }
 
+    /* Bitfields are placed by bit: each goes in the current unit of its
+     * own type if it fits there, otherwise at the start of the next one
+     * (the SysV and AAPCS64 rule, so the layout matches C's). */
+    int bitpos = offset * 8;
     listForEach(fields) {
         ClsField *cls_field = (ClsField *)it->value;
         field = cls_field->type;
         AoStr *field_name = cls_field->field_name;
         int fa = astTypeAlign(field);
+
+        if (cls_field->bit_width >= 0) {
+            int unit_bits = field->size * 8;
+            int width = cls_field->bit_width;
+            if (unit_bits <= 0) unit_bits = 8;
+            if (width == 0 ||
+                (bitpos % unit_bits) + width > unit_bits)
+            {
+                bitpos += (unit_bits - bitpos % unit_bits) % unit_bits;
+            }
+            field->offset = (bitpos / unit_bits) * field->size;
+            field->bit_offset = bitpos % unit_bits;
+            bitpos += width;
+            offset = (bitpos + 7) / 8;
+            /* Named ones align the class like their type; unnamed
+             * padding does not */
+            if (field_name && fa > max_align) max_align = fa;
+            if (field_name) {
+                mapAdd(fields_dict,field_name->data,field);
+            }
+            free(cls_field);
+            continue;
+        }
 
         if (field_name == NULL && parseIsClassOrUnion(field->kind)) {
             if (cc->flags & CCTRL_SAVE_ANONYMOUS) {
@@ -606,6 +751,7 @@ Map *parseClassOffsets(Cctrl *cc,
             field->offset = offset;
             offset += field->size;
         }
+        bitpos = offset * 8;
 
         if (fa > max_align) max_align = fa;
         if (field_name) {
@@ -642,6 +788,7 @@ Map *parseUnionOffsets(Cctrl *cc, int *real_size, int *out_align, List *fields) 
         }
 
         field->offset = 0;
+        field->bit_offset = 0;
         if (field_name) {
             mapAdd(fields_dict,field_name->data,field);
         }
