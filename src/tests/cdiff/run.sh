@@ -29,7 +29,7 @@ if [ ${#files[@]} -eq 0 ]; then files=("$HERE"/*.c); fi
 pass=0; fail=0; failed=()
 for src in "${files[@]}"; do
     name="$(basename "$src" .c)"
-    if ! "$CC" -w -include stdio.h -include stdlib.h -include string.h \
+    if ! "$CC" -w -Wno-parentheses -include stdio.h -include stdlib.h -include string.h \
             "$src" -o "$TMP/$name.ref" 2>"$TMP/$name.ccerr"; then
         echo "SKIP $name: the C compiler rejects it"; cat "$TMP/$name.ccerr"
         continue

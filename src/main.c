@@ -430,6 +430,14 @@ int main(int argc, char **argv) {
     if (args.werror)         cc->flags |= CCTRL_WERROR;
     if (args.memsafe)        cc->flags |= CCTRL_MEMSAFE;
     if (args.optimise)       cc->flags |= CCTRL_OPTIMISE;
+    if (args.infile) {
+        size_t n = strlen(args.infile);
+        if (n >= 2 && args.infile[n-2] == '.' &&
+            (args.infile[n-1] == 'c' || args.infile[n-1] == 'h'))
+        {
+            cc->flags |= CCTRL_C_SOURCE;
+        }
+    }
     irInlineSetEnabled(!args.no_inline && (cc->flags & CCTRL_OPTIMISE));
     irRegPromoteSetEnabled(!args.no_reg_promote);
     irOptSetDevirtualise(args.optimise);

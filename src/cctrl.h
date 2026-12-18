@@ -31,6 +31,11 @@
  * JIT only presently */
 #define CCTRL_MEMSAFE              (1<<8)
 #define CCTRL_OPTIMISE             (1<<9)
+/* The input is C (`.c`/`.h`), not HolyC: integer literals have C's
+ * types, `unsigned int` arithmetic wraps at 32 bits with C's usual
+ * conversions, and `&` binds tighter than `^`. HolyC itself does all
+ * integer arithmetic in 64 bits, as TempleOS does. */
+#define CCTRL_C_SOURCE             (1<<10)
 
 /* For messages */
 #define CCTRL_ICE   0

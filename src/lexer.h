@@ -179,6 +179,8 @@
  * which only needs to colourise, not validate. */
 #define CCF_PERMISSIVE        (1<<8)
 /* Lexing a #define body: `#` and `##` are operators, not directives */
+#define LEX_NUM_UNSIGNED (1<<0)
+#define LEX_NUM_LONG     (1<<1)
 #define CCF_PP_BODY           (1<<9)
 
 #define LEXEME_RAW_PUNCT              (1<<0)
@@ -198,6 +200,8 @@ typedef struct Lexeme {
     int ishex;
     /* Preprocessor flags, PP_NOEXPAND: never expand this identifier */
     int pp_flags;
+    /* Integer literal suffix: LEX_NUM_UNSIGNED (`u`), LEX_NUM_LONG (`l`) */
+    int num_suffix;
     union {
         s64 i64;
         double f64;
@@ -245,6 +249,7 @@ typedef struct Lexer {
     int lineno;
     int flags;
     int ishex;
+    int num_suffix;
     int collecting;
     int skip_else;
     /* Preprocessor: tokens left by macro expansions (a stack), the

@@ -1234,12 +1234,39 @@ static Ast *parsePrimary(Cctrl *cc) {
     }
     case TK_I64: {
         ast = astI64Type(tok->i64);
+        u64 v = (u64)tok->i64;
+        int is_u = tok->num_suffix & LEX_NUM_UNSIGNED;
+        int is_l = tok->num_suffix & LEX_NUM_LONG;
+        if (cc->flags & CCTRL_C_SOURCE) {
+            /* C's type for the literal: the first of int, unsigned int
+             * (not for decimal without `u`), long, unsigned long that
+             * holds it, starting from what the suffix allows */
+            int dec = !tok->ishex && !(tok->start && tok->start[0] == '0');
+            if (!is_l && !is_u && v <= 0x7FFFFFFFULL) {
+                ast->type = astTypeCopy(ast_i32_type);
+            } else if (!is_l && (is_u || !dec) && v <= 0xFFFFFFFFULL) {
+                ast->type = astTypeCopy(ast_u32_type);
+            } else if (!is_u && v <= 0x7FFFFFFFFFFFFFFFULL) {
+                ast->type = astTypeCopy(ast_int_type);
+            } else {
+                ast->type = astTypeCopy(ast_uint_type);
+            }
+        } else if (is_u) {
+            ast->type = astTypeCopy(ast_uint_type);
+        }
         return ast;
     }
     case TK_F64:
         return astF64Type(tok->f64);
     case TK_CHAR_CONST:
         ast = astCharType(tok->i64);
+        if ((cc->flags & CCTRL_C_SOURCE) && tok->i64 <= UCHAR_MAX) {
+            /* A C character constant is an int: 'a' is 97, sizeof 4,
+             * and '\xFF' is -1 where char is signed */
+            ast->i64 = (s64)(signed char)tok->i64;
+            ast->type = astTypeCopy(ast_i32_type);
+            return ast;
+        }
         if (tok->i64 > UCHAR_MAX) {
             ast->type = ast_uint_type;
         }
@@ -1269,7 +1296,12 @@ static Ast *parsePrimary(Cctrl *cc) {
     }
 }
 
-static int parseGetPriority(Lexeme *tok) {
+static int parseGetPriority(Cctrl *cc, Lexeme *tok) {
+    if (cc->flags & CCTRL_C_SOURCE) {
+        /* C: & ^ | in that order. HolyC binds ^ before & */
+        if (tok->i64 == '&') return 9;
+        if (tok->i64 == '^') return 10;
+    }
     switch (tok->i64) {
     case TK_ARROW: 
     case '.':
@@ -1612,9 +1644,89 @@ static s64 astBinOpToTokenPunct(AstBinOp op) {
     }
 }
 
+static int parseIsU32(AstType *t) {
+    return t && astIsIntType(t) && t->size == 4 && !t->issigned;
+}
+
+/* C's usual arithmetic conversions where HolyC's 64-bit arithmetic would
+ * differ: when the operands' common type is `unsigned int`, both are
+ * converted to it and an arithmetic result wraps at 32 bits.
+ * Returns 1 when the result must be wrapped, 2 when it is already
+ * within 32 bits but is still an `unsigned int`, 0 otherwise. */
+static int parseCUnsigned32(AstBinOp op, Ast **left, Ast **right) {
+    AstType *l = (*left)->type, *r = (*right)->type;
+    if (!l || !r || !astIsIntType(l) || !astIsIntType(r)) return 0;
+    switch (op) {
+        case AST_BIN_OP_SHL:
+        case AST_BIN_OP_SHR:
+            /* The left operand alone decides a shift's type */
+            if (!parseIsU32(l)) return 0;
+            return op == AST_BIN_OP_SHL ? 1 : 2;
+        case AST_BIN_OP_ADD: case AST_BIN_OP_SUB: case AST_BIN_OP_MUL:
+        case AST_BIN_OP_DIV: case AST_BIN_OP_MOD:
+        case AST_BIN_OP_BIT_AND: case AST_BIN_OP_BIT_OR: case AST_BIN_OP_BIT_XOR:
+        case AST_BIN_OP_LT: case AST_BIN_OP_GT: case AST_BIN_OP_LE:
+        case AST_BIN_OP_GE: case AST_BIN_OP_EQ: case AST_BIN_OP_NE:
+            break;
+        default:
+            return 0;
+    }
+    if (!(parseIsU32(l) || parseIsU32(r)) || l->size > 4 || r->size > 4) return 0;
+    if (!parseIsU32(l)) *left = astCast(*left, ast_u32_type);
+    if (!parseIsU32(r)) *right = astCast(*right, ast_u32_type);
+    switch (op) {
+        case AST_BIN_OP_ADD: case AST_BIN_OP_SUB: case AST_BIN_OP_MUL:
+            return 1;
+        case AST_BIN_OP_DIV: case AST_BIN_OP_MOD:
+        case AST_BIN_OP_BIT_AND: case AST_BIN_OP_BIT_OR: case AST_BIN_OP_BIT_XOR:
+            return 2;
+        default:
+            return 0; /* a comparison: an int */
+    }
+}
+
+/* Cut a 64-bit result to `unsigned int`: typed wide so the cast
+ * really narrows */
+Ast *parseWrapU32(Ast *ast) {
+    ast->type = astTypeCopy(ast_uint_type);
+    return astCast(ast, ast_u32_type);
+}
+
+static int parseIsRelational(AstBinOp op) {
+    return op == AST_BIN_OP_LT || op == AST_BIN_OP_GT ||
+           op == AST_BIN_OP_LE || op == AST_BIN_OP_GE;
+}
+
 Ast *parseCreateBinaryOp(Cctrl *cc, AstBinOp operation, Ast *left, Ast *right) {
     int is_err = 0;
+    int c_source = cc->flags & CCTRL_C_SOURCE;
+    if (c_source && parseIsRelational(operation) && left->kind == AST_BINOP &&
+        parseIsRelational(left->binop))
+    {
+        /* C: `a < b < c` is `(a < b) < c`. HolyC reads it as a range,
+         * `a < b && b < c`; making the inner comparison an int value
+         * keeps it from being taken for one. */
+        left = astCast(left, ast_i32_type);
+    }
+    int wrap = c_source ? parseCUnsigned32(operation, &left, &right) : 0;
     Ast *binop = astBinaryOp(operation,left,right,&is_err);
+    if (wrap == 1 && !is_err) {
+        return parseWrapU32(binop);
+    }
+    if (wrap == 2 && !is_err) {
+        binop->type = astTypeCopy(ast_u32_type);
+        return binop;
+    }
+    if (c_source && !is_err && binop->type && astIsIntType(binop->type) &&
+        operation != AST_BIN_OP_ASSIGN &&
+        left->type && right->type &&
+        astIsIntType(left->type) && astIsIntType(right->type) &&
+        left->type->size <= 4 && right->type->size <= 4 &&
+        !parseIsU32(left->type) && !parseIsU32(right->type))
+    {
+        /* Integer promotion: narrower operands make an int */
+        binop->type = astTypeCopy(ast_i32_type);
+    }
     if (!is_err) {
         return binop;
     } else if (is_err && !(cc->flags & CCTRL_TRANSPILING)) {
@@ -1703,7 +1815,7 @@ Ast *parseExpr(Cctrl *cc, int prec) {
             return LHS;
         }
 
-        prec2 = parseGetPriority(tok);
+        prec2 = parseGetPriority(cc, tok);
         if (prec2 < 0 || prec <= prec2) {
             cctrlTokenRewind(cc);
             return LHS;
@@ -2198,6 +2310,12 @@ Ast *parseUnaryExpr(Cctrl *cc) {
             default:                type = operand->type; break;
         }
 
+        if ((cc->flags & CCTRL_C_SOURCE) && parseIsU32(operand->type) &&
+            (unary_op == AST_UN_OP_MINUS || unary_op == AST_UN_OP_BIT_NOT))
+        {
+            /* `-u`, `~u` on an unsigned int wrap at 32 bits */
+            return parseWrapU32(astUnaryOperator(type, unary_op, operand));
+        }
         return astUnaryOperator(type, unary_op, operand);
     }
     

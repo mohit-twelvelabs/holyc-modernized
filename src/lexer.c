@@ -1178,12 +1178,17 @@ int lexNumeric(Lexer *l, int _isfloat) {
         return -1;
     }
 
-    /* C suffixes: 10u 10UL 10ll 1.5f - the value is the same */
+    /* C suffixes: 10u 10UL 10ll 1.5f. The value is the same; `u` makes
+     * the literal unsigned, which C's conversions depend on. */
     int suffix = 0;
+    l->num_suffix = 0;
     while (start[numlen + suffix] == 'u' || start[numlen + suffix] == 'U' ||
            start[numlen + suffix] == 'l' || start[numlen + suffix] == 'L' ||
            (isfloat && (start[numlen + suffix] == 'f' ||
                         start[numlen + suffix] == 'F'))) {
+        char sc = start[numlen + suffix];
+        if (!isfloat && (sc == 'u' || sc == 'U')) l->num_suffix |= LEX_NUM_UNSIGNED;
+        if (!isfloat && (sc == 'l' || sc == 'L')) l->num_suffix |= LEX_NUM_LONG;
         suffix++;
     }
 
@@ -1313,7 +1318,9 @@ static int lexCore(Lexer *l, Lexeme *le) {
                     le->i64 = l->cur_i64;
                 }
                 le->ishex = l->ishex;
+                le->num_suffix = l->num_suffix;
                 l->ishex = 0;
+                l->num_suffix = 0;
                 return 1;
 
             case '\"': {
@@ -1516,7 +1523,9 @@ static int lexCore(Lexer *l, Lexeme *le) {
                         le->i64 = l->cur_i64;
                     }
                     le->ishex = l->ishex;
+                    le->num_suffix = l->num_suffix;
                     l->ishex = 0;
+                    l->num_suffix = 0;
                     return 1;
                 } else if (lexPeekMatch(l,'.')) {
                     lexNextChar(l);
@@ -1617,6 +1626,7 @@ static int lexCore(Lexer *l, Lexeme *le) {
 
 int lex(Lexer *l, Lexeme *le) {
     le->pp_flags = 0;
+    le->num_suffix = 0;
     int rc = lexCore(l, le);
     if (rc != 1) return rc;
     le->line = l->tok_start_line;
@@ -1777,6 +1787,7 @@ static Lexeme *ppMarker(int tk_type, void *payload) {
     le->tk_type = tk_type;
     le->i64 = (s64)payload;
     le->pp_flags = 0;
+    le->num_suffix = 0;
     return le;
 }
 
@@ -1891,6 +1902,7 @@ static Lexeme *ppStringify(Vec *arg, Lexeme *site) {
     le->line = site->line;
     le->col = site->col;
     le->pp_flags = 0;
+    le->num_suffix = 0;
     aoStrRelease(raw);
     aoStrRelease(esc);
     return le;
