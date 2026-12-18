@@ -56,21 +56,36 @@ for src in "${srcs[@]}"; do
     if [ -f "$src.expected" ]; then
         cp "$src.expected" want; wrc=0
     else
-        "$CC" -w -Wno-parentheses -include stdio.h -include stdlib.h \
-             -include string.h "$src" -o ref -lm 2>/dev/null || { echo "skip $n: cc fails"; continue; }
+        if ! "$CC" -w -Wno-parentheses -include stdio.h -include stdlib.h \
+             -include string.h "$src" -o ref -lm 2>/dev/null; then
+            # Not skipped: a run that tests nothing must not pass
+            fail=$((fail+1)); regress+=("$n"); echo "FAIL $n: cc rejects it"
+            continue
+        fi
         run5 ./ref > want 2>/dev/null; wrc=$?
     fi
     if ! $H -baptize "$src" -o "$n.HC" 2>err; then
         why="convert: $(head -c 200 err)"
     else
-        for m in jit aot O; do
+        # AOT first: a compile error and a crash of the program are
+        # then told apart, which -jit (both in one process) cannot do
+        for m in aot O jit; do
             case $m in
+                aot|O)
+                    flag=""; [ $m = O ] && flag="-O"
+                    if ! $H $flag "$n.HC" -o bin 2>err; then
+                        why="$m compile: $(sed 's/\x1b\[[0-9;]*m//g' err | grep -m1 -E 'rror|ERROR' | head -c 160)"
+                        break
+                    fi
+                    run5 ./bin > got 2>err; rc=$? ;;
                 jit) run5 $H -jit "$n.HC" > got 2>err; rc=$? ;;
-                aot) if $H "$n.HC" -o bin 2>err; then run5 ./bin > got 2>>err; rc=$?; else rc=999; fi ;;
-                O)   if $H -O "$n.HC" -o bin 2>err; then run5 ./bin > got 2>>err; rc=$?; else rc=999; fi ;;
             esac
             if [ $rc -ne $wrc ] || ! diff -q want got >/dev/null 2>&1; then
-                why="$m: rc=$rc want $wrc $(sed 's/\x1b\[[0-9;]*m//g' err | grep -m1 -E 'rror|ERROR' | head -c 160)"
+                if [ $rc -ne $wrc ]; then
+                    why="$m run: exit $rc, want $wrc"
+                else
+                    why="$m run: output differs: $(diff want got | sed -n 2p | head -c 120)"
+                fi
                 break
             fi
         done

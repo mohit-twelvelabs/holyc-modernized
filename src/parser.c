@@ -410,6 +410,11 @@ static Ast *parseInitBody(Cctrl *cc, AstType *type, int braced, Ast *pending) {
         }
     }
 
+    Vec *as_written = NULL;
+    if (is_class && type->kind == AST_TYPE_CLASS) {
+        as_written = astVecNew();
+        for (u64 k = 0; k < slots->size; ++k) vecPush(as_written, slots->entries[k]);
+    }
     if (is_class && type->kind == AST_TYPE_CLASS) {
         /* Bitfields whose storage overlaps become ONE item, built from
          * all their values and stored through the widest of them that
@@ -497,7 +502,17 @@ static Ast *parseInitBody(Cctrl *cc, AstType *type, int braced, Ast *pending) {
     Ast *result = astArrayInit(initlist);
     /* Emitters place each item at its field's offset from this */
     result->type = type;
+    result->bf_init = as_written;
     return result;
+}
+
+/* The anonymous members parse*Offsets just flattened, for the type
+ * being defined (read and cleared by parseClassOrUnion) */
+static Vec *parse_anon_members = NULL;
+
+static void parseNoteAnonymous(AstType *anon) {
+    if (!parse_anon_members) parse_anon_members = astVecNew();
+    vecPush(parse_anon_members, anon);
 }
 
 void parseFlattenAnnonymous(AstType *anon,
@@ -860,6 +875,7 @@ Map *parseClassOffsets(Cctrl *cc,
                 mapAdd(fields_dict,astAnnonymousLabel(),field);
             }
             offset += CalcPadding(offset, fa);
+            parseNoteAnonymous(field);
             parseFlattenAnnonymous(field,fields_dict,offset,0);
             offset += field->size;
         } else {
@@ -908,6 +924,7 @@ Map *parseUnionOffsets(Cctrl *cc, int *real_size, int *out_align, List *fields) 
             if (cc->flags & CCTRL_SAVE_ANONYMOUS) {
                 mapAdd(fields_dict,astAnnonymousLabel(),field);
             }
+            parseNoteAnonymous(field);
             parseFlattenAnnonymous(field,fields_dict,0,0);
             continue;
         }
@@ -1022,14 +1039,43 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
         return prev;
     }
 
+    Vec *pads = NULL;
+    {
+        /* Unnamed bitfields leave no trace in fields_dict; read
+         * them before the offset passes free the list's entries */
+        Vec *pending = NULL;
+        listForEach(fields) {
+            ClsField *f = it->value;
+            if (f->field_name == NULL && f->bit_width >= 0) {
+                AstFieldPad *pad = (AstFieldPad *)malloc(sizeof(AstFieldPad));
+                pad->before = NULL;
+                pad->type = f->type;
+                pad->width = f->bit_width;
+                if (!pending) pending = astVecNew();
+                vecPush(pending, pad);
+                if (!pads) pads = astVecNew();
+                vecPush(pads, pad);
+            } else if (pending && f->field_name) {
+                for (u64 i = 0; i < pending->size; ++i) {
+                    ((AstFieldPad *)pending->entries[i])->before = f->field_name;
+                }
+                pending = NULL;
+            }
+        }
+    }
+    parse_anon_members = NULL;
     if (is_class) {
         fields_dict = parseClassOffsets(cc,&aligned_size,&aligned,fields,base_class,tag,is_intrinsic);
     } else {
         fields_dict = parseUnionOffsets(cc,&aligned_size,&aligned,fields);
     }
+    Vec *anon_members = parse_anon_members;
+    parse_anon_members = NULL;
     listRelease(fields,NULL);
 
     if (prev && fields_dict) {
+        prev->field_pads = pads;
+        prev->anon_members = anon_members;
         prev->fields = fields_dict;
         prev->size = aligned_size;
         prev->alignment = (u32)aligned;
@@ -1052,6 +1098,8 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
         ref = astClassType(NULL,tag,aligned_size,is_intrinsic);
     }
     ref->alignment = (u32)aligned;
+    ref->field_pads = pads;
+    ref->anon_members = anon_members;
     if (!is_class) ref->kind = AST_TYPE_UNION;
     ref->line = tag_line;
     ref->col = tag_col;
@@ -2190,6 +2238,7 @@ static_named:;
 
                     cc->localenv = env;
                     mapAdd(env,gvar_ast->gname->data,gvar_ast);
+                    ast->flags |= AST_FLAG_STATIC_LOCAL;
                     listAppend(cc->ast_list,ast);
                     return ast;
                 }
@@ -2225,6 +2274,7 @@ static_named:;
                 }
                 cc->localenv = env;
                 mapAdd(env,gvar_ast->gname->data,gvar_ast);
+                ast->flags |= AST_FLAG_STATIC_LOCAL;
                 listAppend(cc->ast_list,ast);
                 return ast;
             }

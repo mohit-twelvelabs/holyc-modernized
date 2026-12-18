@@ -12,6 +12,7 @@
  * Macros, enum names and comments do not survive; they were gone once the
  * file was parsed. */
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,9 +38,25 @@ typedef struct Bap {
     Set *names_used; /* every name given to a type */
     int anon;
     int lvl;         /* how tightly the last expression printed binds */
+    int line;        /* source line of the statement being printed */
+    Map *late_init;  /* global name -> initialiser hcc runs at startup */
+    Map *literals;   /* __literalN -> its declaration (file-scope (T){}) */
+    const char *infile;
 } Bap;
 
 static AoStr *bapExpr(Bap *b, Ast *ast);
+
+/* Nothing is guessed: what cannot be converted stops the conversion */
+__attribute__((noreturn, format(printf, 3, 4)))
+static void bapFail(Bap *b, int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "hcc -baptize: %s:%d: ", b->infile, line);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    exit(1);
+}
 static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent);
 static AoStr *bapDecl(Bap *b, AstType *type, const char *inner);
 static AoStr *bapTypeName(Bap *b, AstType *t);
@@ -88,11 +105,8 @@ static int bapNameTaken(Bap *b, const char *name) {
     return 0;
 }
 
-static int bapIsAnonMember(char *key, s64 key_len) {
-    return key_len > 10 && !strncmp(key, "cls_label ", 10);
-}
-
-static void bapFields(Bap *b, AoStr *out, Map *fields, Set *seen, int indent);
+static void bapFields(Bap *b, AoStr *out, AstType *cls, Set *seen, int indent);
+static AoStr *bapTypeStr(Bap *b, AstType *t);
 
 /* Make sure a class or union from this file is defined in `defs` before
  * anything that needs its size */
@@ -109,13 +123,6 @@ static void bapDefine(Bap *b, AstType *t) {
     mapIterInit(t->fields, &it);
     while (mapIterNext(&it)) {
         AstType *f = it.node->value;
-        if (bapIsAnonMember(it.node->key, it.node->key_len)) {
-            /* printed inline, but its own members may need definitions */
-            MapIter in;
-            mapIterInit(f->fields, &in);
-            while (mapIterNext(&in)) bapDefine(b, in.node->value);
-            continue;
-        }
         if (f != t) bapDefine(b, f);
     }
 
@@ -123,32 +130,60 @@ static void bapDefine(Bap *b, AstType *t) {
     aoStrCatPrintf(def, "%s %s\n{\n",
                    t->kind == AST_TYPE_UNION ? "union" : "class", name->data);
     Set *seen = setNew(16, &set_cstring_type);
-    bapFields(b, def, t->fields, seen, 2);
+    bapFields(b, def, t, seen, 2);
     aoStrCatPrintf(def, "};\n\n");
     aoStrCatAoStr(b->defs, def);
 }
 
-static void bapFields(Bap *b, AoStr *out, Map *fields, Set *seen, int indent) {
+/* The unnamed bitfields declared just before `name` (NULL: at the end) */
+static void bapPads(Bap *b, AoStr *out, AstType *cls, const char *name,
+                    int indent) {
+    if (!cls->field_pads) return;
+    for (u64 i = 0; i < cls->field_pads->size; ++i) {
+        AstFieldPad *pad = cls->field_pads->entries[i];
+        int match = name ? (pad->before && !strcmp(pad->before->data, name))
+                         : pad->before == NULL;
+        if (!match) continue;
+        aoStrCatRepeat(out, " ", indent);
+        aoStrCatPrintf(out, "%s : %d;\n", bapTypeStr(b, pad->type)->data,
+                       pad->width);
+    }
+}
+
+/* The anonymous member of `cls` that field `name` was flattened from */
+static AstType *bapAnonOf(AstType *cls, const char *name) {
+    if (!cls->anon_members) return NULL;
+    for (u64 i = 0; i < cls->anon_members->size; ++i) {
+        AstType *a = cls->anon_members->entries[i];
+        if (a->fields && mapGet(a->fields, (void *)name)) return a;
+    }
+    return NULL;
+}
+
+static void bapFields(Bap *b, AoStr *out, AstType *cls, Set *seen, int indent) {
     MapIter it;
-    mapIterInit(fields, &it);
+    mapIterInit(cls->fields, &it);
     while (mapIterNext(&it)) {
         char *key = it.node->key;
         s64 key_len = it.node->key_len;
         AstType *f = it.node->value;
         char *name = strndup(key, key_len);
         if (setHas(seen, name)) continue;
-        setAdd(seen, name);
-        if (bapIsAnonMember(key, key_len)) {
+        bapPads(b, out, cls, name, indent);
+        AstType *anon = bapAnonOf(cls, name);
+        if (anon) {
+            /* print the anonymous member whole, where its first field is */
             aoStrCatRepeat(out, " ", indent);
             aoStrCatPrintf(out, "%s\n",
-                           f->kind == AST_TYPE_UNION ? "union" : "class");
+                           anon->kind == AST_TYPE_UNION ? "union" : "class");
             aoStrCatRepeat(out, " ", indent);
             aoStrCatPrintf(out, "{\n");
-            bapFields(b, out, f->fields, seen, indent + 2);
+            bapFields(b, out, anon, seen, indent + 2);
             aoStrCatRepeat(out, " ", indent);
             aoStrCatPrintf(out, "};\n");
             continue;
         }
+        setAdd(seen, name);
         AoStr *decl = bapDecl(b, f, name);
         aoStrCatRepeat(out, " ", indent);
         if (f->bit_width > 0) {
@@ -157,6 +192,7 @@ static void bapFields(Bap *b, AoStr *out, Map *fields, Set *seen, int indent) {
             aoStrCatPrintf(out, "%s;\n", decl->data);
         }
     }
+    bapPads(b, out, cls, NULL, indent);
 }
 
 static AoStr *bapTypeName(Bap *b, AstType *t) {
@@ -257,7 +293,8 @@ static AoStr *bapDecl(Bap *b, AstType *t, const char *inner) {
             return bapDecl(b, t->rettype, in->data);
         }
         default:
-            return aoStrPrintf("I64 %s", inner);
+            bapFail(b, b->line, "cannot convert a type of kind %d (%s)",
+                    t->kind, inner);
     }
 }
 
@@ -569,17 +606,56 @@ static AoStr *bapUnop(Bap *b, Ast *ast) {
     }
 }
 
+/* The name of the k-th field (flattened order) of a class */
+static char *bapFieldNameAt(AstType *cls, int k) {
+    MapIter it;
+    mapIterInit(cls->fields, &it);
+    int i = 0;
+    while (mapIterNext(&it)) {
+        if (i++ == k) return strndup(it.node->key, it.node->key_len);
+    }
+    return NULL;
+}
+
 static AoStr *bapInit(Bap *b, Ast *init, AstType *t) {
     if (init->kind == AST_ARRAY_INIT) {
+        AstType *it_t = init->type ? init->type : t;
+        int is_class = it_t && it_t->kind == AST_TYPE_CLASS && it_t->fields;
         AoStr *out = aoStrPrintf("{");
-        int i = 0;
+        int k = 0, n = 0;
         listForEach(init->arrayinit) {
             Ast *e = it->value;
-            if (i++) aoStrCatPrintf(out, ", ");
-            AstType *et = t && t->kind == AST_TYPE_ARRAY ? t->ptr : NULL;
-            AoStr *s = et ? bapInit(b, e, et) : bapExpr(b, e);
-            aoStrCatAoStr(out, bapAt(s, b->lvl, LV_BINARY));
+            AstType *et = NULL;
+            if (it_t && it_t->kind == AST_TYPE_ARRAY) et = it_t->ptr;
+            else if (is_class) et = astClassFieldAt(it_t, k);
+            AoStr *s = NULL;
+            if (is_class) {
+                /* By name: the C front end has already put each value in
+                 * its field's slot, and a gap (a union sibling, a field
+                 * no one named) must stay unwritten */
+                Ast *v = e;
+                if (et && et->bit_width > 0) {
+                    /* hcc packed the bitfields into units; the values
+                     * as written are kept */
+                    v = init->bf_init && (u64)k < init->bf_init->size
+                      ? init->bf_init->entries[k] : NULL;
+                }
+                if (v && !(v->flags & AST_FLAG_INIT_GAP)) {
+                    AoStr *val = et ? bapInit(b, v, et) : bapExpr(b, v);
+                    val = bapAt(val, b->lvl, LV_BINARY);
+                    s = aoStrPrintf(".%s = %s", bapFieldNameAt(it_t, k), val->data);
+                }
+            } else {
+                s = et ? bapInit(b, e, et) : bapExpr(b, e);
+                s = bapAt(s, b->lvl, LV_BINARY);
+            }
+            if (s) {
+                if (n++) aoStrCatPrintf(out, ", ");
+                aoStrCatAoStr(out, s);
+            }
+            k++;
         }
+        if (n == 0) aoStrCatPrintf(out, "0");
         aoStrCatPrintf(out, "}");
         b->lvl = LV_POSTFIX;
         return out;
@@ -604,8 +680,18 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             return aoStrPrintf("\"%s\"", ast->sval->data);
         case AST_LVAR:
             return aoStrDup(ast->lname);
-        case AST_GVAR:
+        case AST_GVAR: {
+            /* a compound literal at file scope, printed where it was */
+            Ast *lit = b->literals ? mapGet(b->literals, ast->gname->data) : NULL;
+            if (lit) {
+                AstType *t = lit->declvar->type;
+                bapDefine(b, t);
+                AoStr *init = bapInit(b, lit->declinit, t);
+                b->lvl = LV_POSTFIX;
+                return aoStrPrintf("(%s)%s", bapTypeStr(b, t)->data, init->data);
+            }
             return aoStrDup(ast->gname);
+        }
         case AST_FUNC:
         case AST_FUN_PROTO:
         case AST_EXTERN_FUNC:
@@ -698,8 +784,8 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
         case AST_DEFAULT_PARAM:
             return aoStrDup(ast->declvar->lname);
         default:
-            return aoStrPrintf("/* baptize: %s */0",
-                               astKindToString(ast->kind));
+            bapFail(b, ast->line, "cannot convert a %s expression",
+                    astKindToString(ast->kind));
     }
 }
 
@@ -719,9 +805,12 @@ static AoStr *bapDeclStmt(Bap *b, Ast *ast) {
     if (v->kind == AST_GVAR && v->is_static) {
         d = aoStrPrintf("static %s", d->data);
     }
-    if (ast->declinit) {
-        return aoStrPrintf("%s = %s", d->data,
-                           bapInit(b, ast->declinit, v->type)->data);
+    Ast *init = ast->declinit;
+    if (!init && v->kind == AST_GVAR && b->late_init) {
+        init = mapGet(b->late_init, v->gname->data);
+    }
+    if (init) {
+        return aoStrPrintf("%s = %s", d->data, bapInit(b, init, v->type)->data);
     }
     return d;
 }
@@ -741,6 +830,7 @@ static void bapBody(Bap *b, AoStr *out, Ast *body, int indent) {
 
 static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
     if (!ast) return;
+    if (ast->line > 0) b->line = ast->line;
     switch (ast->kind) {
         case AST_COMPOUND_STMT:
             bapIndent(out, indent - 2);
@@ -944,7 +1034,7 @@ static u32 bapFileId(Cctrl *cc, const char *infile) {
     return 0;
 }
 
-static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only) {
+static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only, List *statics) {
     AstType *ft = fn->type;
     AoStr *params = bapParams(b, fn->params, fn->has_var_args);
     AoStr *head = aoStrPrintf("%s(%s)", fn->fname->data, params->data);
@@ -959,7 +1049,22 @@ static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only) {
     }
     if (proto_only) return aoStrPrintf("%s;\n", decl->data);
     AoStr *out = aoStrPrintf("%s\n", decl->data);
-    bapStmt(b, out, fn->body, 2);
+    if (statics && !listEmpty(statics)) {
+        /* the function's static locals, which hcc hoisted out of it */
+        aoStrCatPrintf(out, "{\n");
+        listForEach(statics) {
+            aoStrCatPrintf(out, "  %s;\n", bapDeclStmt(b, it->value)->data);
+        }
+        Ast *body = fn->body;
+        if (body && body->kind == AST_COMPOUND_STMT) {
+            listForEach(body->stms) bapStmt(b, out, it->value, 2);
+        } else {
+            bapStmt(b, out, body, 2);
+        }
+        aoStrCatPrintf(out, "}\n");
+    } else {
+        bapStmt(b, out, fn->body, 2);
+    }
     aoStrPutChar(out, '\n');
     return out;
 }
@@ -968,6 +1073,7 @@ AoStr *baptize(Cctrl *cc, const char *infile) {
     Bap b;
     memset(&b, 0, sizeof(b));
     b.cc = cc;
+    b.infile = infile;
     b.file_id = bapFileId(cc, infile);
     b.fwd = aoStrNew();
     b.defs = aoStrNew();
@@ -979,6 +1085,33 @@ AoStr *baptize(Cctrl *cc, const char *infile) {
     AoStr *protos = aoStrNew();
     AoStr *body = aoStrNew();
     Set *seen = setNew(32, &set_cstring_type);
+    /* A global whose initialiser is not a constant (`int *p = &x;`) is
+     * declared bare; the store runs at startup from cc->initalisers.
+     * It is printed back as the declaration's initialiser. */
+    Map *late_init = mapNew(16, &map_cstring_opaque_type);
+    listForEach(cc->initalisers) {
+        Ast *a = it->value;
+        if (a->file_id != b.file_id) continue;
+        if (a->kind == AST_BINOP && a->binop == AST_BIN_OP_ASSIGN &&
+            a->left->kind == AST_GVAR) {
+            mapAdd(late_init, a->left->gname->data, a->right);
+        } else {
+            bapFail(&b, a->line, "cannot convert a %s at file scope",
+                    astKindToString(a->kind));
+        }
+    }
+    b.late_init = late_init;
+    b.literals = mapNew(16, &map_cstring_opaque_type);
+    listForEach(cc->ast_list) {
+        Ast *a = it->value;
+        if (a->kind == AST_DECL && a->declvar->kind == AST_GVAR &&
+            !strncmp(a->declvar->gname->data, "__literal", 9)) {
+            mapAdd(b.literals, a->declvar->gname->data, a);
+        }
+    }
+
+    /* static locals come just before their function */
+    List *pending_statics = NULL;
 
     listForEach(cc->ast_list) {
         Ast *ast = it->value;
@@ -986,13 +1119,20 @@ AoStr *baptize(Cctrl *cc, const char *infile) {
         if (ast->kind == AST_FUNC) {
             if (setHas(seen, ast->fname->data)) continue;
             setAdd(seen, ast->fname->data);
-            aoStrCatAoStr(protos, bapFunction(&b, ast, 1));
-            aoStrCatAoStr(body, bapFunction(&b, ast, 0));
+            aoStrCatAoStr(protos, bapFunction(&b, ast, 1, NULL));
+            aoStrCatAoStr(body, bapFunction(&b, ast, 0, pending_statics));
+            pending_statics = NULL;
         } else if (ast->kind == AST_DECL) {
+            if (ast->flags & AST_FLAG_STATIC_LOCAL) {
+                if (!pending_statics) pending_statics = listNew();
+                listAppend(pending_statics, ast);
+                continue;
+            }
             Ast *v = ast->declvar;
             char *name = v->kind == AST_GVAR ? v->gname->data
                        : v->kind == AST_LVAR ? v->lname->data : NULL;
             if (!name || setHas(seen, name)) continue;
+            if (mapGet(b.literals, name)) continue;
             setAdd(seen, name);
             aoStrCatPrintf(body, "%s;\n\n", bapDeclStmt(&b, ast)->data);
         }

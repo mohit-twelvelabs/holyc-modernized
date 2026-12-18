@@ -198,7 +198,23 @@ typedef struct AstType {
      * bit `bit_offset` of the T-sized unit at `offset`. 0 = not one. */
     int bit_width;
     int bit_offset;
+
+    /* Class or union: its unnamed bitfields (`int : 3;`, `int : 0;`),
+     * which take no place in `fields`. Kept for hcc -baptize, which
+     * prints the class back. Vec of AstFieldPad; NULL when none. */
+    struct Vec *field_pads;
+    /* Class or union: its anonymous struct/union members, whose fields
+     * `fields` holds flattened. Vec of AstType *; NULL when none. */
+    struct Vec *anon_members;
 } AstType;
+
+/* An unnamed bitfield, declared just before the field `before` (NULL:
+ * after the last field) */
+typedef struct AstFieldPad {
+    AoStr *before;
+    AstType *type;
+    int width;
+} AstFieldPad;
 
 
 /* Just a hint */
@@ -221,6 +237,9 @@ typedef struct AstType {
 /* C source: an AST_EXTERN_FUNC made from a variadic prototype with no
  * body yet. Its calls use the C variadic ABI until a body turns up */
 #define AST_FLAG_C_VARIADIC_PROTO (1<<5)
+/* The declaration of a `static` local, hoisted onto cc->ast_list ahead
+ * of its function (hcc -baptize puts it back in the function) */
+#define AST_FLAG_STATIC_LOCAL (1<<6)
 
 
 /* AST_LVAR.pinned_kind values. */
@@ -264,6 +283,9 @@ typedef struct Ast {
     struct AstBitfield *bitfield;
     /* A lowered bitfield write, as written (for hcc -baptize) */
     struct AstBitfieldUpdate *bf_update;
+    /* A class initialiser with bitfields: each slot's value before
+     * the bitfields were packed into units (for hcc -baptize) */
+    struct Vec *bf_init;
     union {
         struct {
         /* 8, 16, 32, 64 bit number */
