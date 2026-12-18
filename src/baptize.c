@@ -765,13 +765,15 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             return aoStrPrintf("%s ? %s : %s", c->data, th->data, el->data);
         }
         case AST_SEQ: {
-            AoStr *out = aoStrNew();
+            /* HolyC has the comma operator only inside parentheses */
+            AoStr *out = aoStrPrintf("(");
             int i = 0;
             listForEach(ast->stms) {
                 if (i++) aoStrCatPrintf(out, ", ");
                 aoStrCatAoStr(out, bapOperand(b, it->value, LV_BINARY));
             }
-            b->lvl = LV_COMMA;
+            aoStrCatPrintf(out, ")");
+            b->lvl = LV_POSTFIX;
             return out;
         }
         case AST_COMPOUND_LIT: {
@@ -830,6 +832,30 @@ static void bapBody(Bap *b, AoStr *out, Ast *body, int indent) {
     if (body) bapStmt(b, out, body, indent);
     bapIndent(out, indent - 2);
     aoStrCatPrintf(out, "}\n");
+}
+
+/* A statement of a case. HolyC ends a case at a `{...}` block where C
+ * runs on, so a block here is never printed bare: without declarations
+ * its statements go inline, with them it goes under an `if (1)` */
+static void bapCaseStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
+    if (!ast || ast->kind != AST_COMPOUND_STMT) {
+        bapStmt(b, out, ast, indent);
+        return;
+    }
+    int has_decl = 0;
+    listForEach(ast->stms) {
+        Ast *st = it->value;
+        if (st && st->kind == AST_DECL) has_decl = 1;
+    }
+    if (has_decl) {
+        bapIndent(out, indent);
+        aoStrCatPrintf(out, "if (1)\n");
+        bapStmt(b, out, ast, indent + 2);
+        return;
+    }
+    listForEach(ast->stms) {
+        bapCaseStmt(b, out, it->value, indent);
+    }
 }
 
 static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
@@ -970,7 +996,7 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             }
             if (ast->case_asts) {
                 listForEach(ast->case_asts) {
-                    bapStmt(b, out, it->value, indent);
+                    bapCaseStmt(b, out, it->value, indent);
                 }
             }
             return;
@@ -989,6 +1015,13 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             }
             /* FALLTHROUGH */
         default: {
+            if (ast->kind == AST_SEQ && !ast->bf_update) {
+                /* `a++, b++;` is two statements */
+                listForEach(ast->stms) {
+                    bapStmt(b, out, it->value, indent);
+                }
+                return;
+            }
             AoStr *e = bapExpr(b, ast);
             if (e->len) {
                 bapIndent(out, indent);

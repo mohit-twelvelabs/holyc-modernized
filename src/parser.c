@@ -667,7 +667,7 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
                 if (tokenPunctIs(tok, ';')) break;
                 cctrlRaiseException(cc, "Expected `;` after a bitfield");
             }
-            if (cc->flags & CCTRL_C_SOURCE) {
+            if (parseWantsCDeclarator(cc)) {
                 /* `int (*rows)[3];`, `int (*tbl[2])(int);` */
                 next_type = parseCDeclarator(cc, next_type, &tok_name, NULL);
                 if (!tok_name) {
@@ -1683,7 +1683,7 @@ Ast *parseForLoopInitialiser(Cctrl *cc) {
 
     if (parseIsTypeStart(cc,tok)) {
         AstType *type = parseDeclSpec(cc);
-        if (cc->flags & CCTRL_C_SOURCE) {
+        if (parseWantsCDeclarator(cc)) {
             /* `for (int (*r)[3] = grid; ...)` */
             Lexeme *dname;
             type = parseCDeclarator(cc, type, &dname, NULL);
@@ -2444,7 +2444,7 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
                 parseRegModifier(cc, &pinned_kind, &pinned_reg);
                 peek = cctrlTokenPeek(cc);
 
-                if (cc->flags & CCTRL_C_SOURCE) {
+                if (parseWantsCDeclarator(cc)) {
                     Lexeme *dname;
                     type = parseCDeclarator(cc, next_type, &dname, NULL);
                     if (!dname) {
@@ -3719,9 +3719,13 @@ declarator:
         }
 
         static Lexeme fnptr_name;
-        if (tokenPunctIs(name,'(') && type != NULL &&
-            (cc->flags & CCTRL_C_SOURCE))
-        {
+        int c_declarator = 0;
+        if (tokenPunctIs(name,'(') && type != NULL) {
+            cctrlTokenRewind(cc);
+            c_declarator = parseWantsCDeclarator(cc);
+            cctrlTokenGet(cc);
+        }
+        if (c_declarator) {
             /* `int (*g)(int)`, `int (*p)[3]`, `int (*f(int))(char) {` */
             Lexeme *dname;
             Vec *fn_params;

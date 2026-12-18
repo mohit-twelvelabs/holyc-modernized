@@ -644,6 +644,22 @@ Lexeme *cctrlTokenPeekBy(Cctrl *cc, int cnt) {
     return tokenRingBufferPeekBy(cc->token_buffer, cnt-1);
 }
 
+/* The token `n` past the next one (`n` = 0 is the next one), reading
+ * more from the lexer when the buffer holds fewer. Raw: no macro
+ * expansion beyond the next token. NULL past the end of the input. */
+Lexeme *cctrlTokenPeekAhead(Cctrl *cc, int n) {
+    if (n == 0) return cctrlTokenPeek(cc);
+    TokenRingBuffer *rb = cc->token_buffer;
+    assert(n < CCTRL_TOKEN_BUFFER_SIZE / 2);
+    while (cc->lexer_ && rb->size <= n) {
+        s64 before = rb->size;
+        cctrLoadNextTokens(cc, 1);
+        if (rb->size == before) break;
+    }
+    if (rb->size <= n) return NULL;
+    return cctrlTokenPeekBy(cc, n);
+}
+
 Lexeme *cctrlTokenPeek(Cctrl *cc) {
     Lexeme *token = tokenRingBufferPeek(cc->token_buffer);
     s64 offset = 0;

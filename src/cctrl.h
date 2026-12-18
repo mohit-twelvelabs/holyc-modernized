@@ -290,6 +290,7 @@ Lexeme *cctrlTokenGet(Cctrl *cc);
 Lexeme *cctrlAsmTokenGet(Cctrl *cc);
 Lexeme *cctrlTokenPeek(Cctrl *cc);
 Lexeme *cctrlTokenPeekBy(Cctrl *cc, int cnt);
+Lexeme *cctrlTokenPeekAhead(Cctrl *cc, int n);
 void cctrlInitMacroProcessor(Cctrl *cc);
 void cctrlTokenRewind(Cctrl *cc);
 void cctrlTokenExpect(Cctrl *cc, s64 expected);

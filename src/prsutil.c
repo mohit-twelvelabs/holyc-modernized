@@ -239,6 +239,22 @@ double evalFloatExprOrErr(Ast *ast, int *_ok) {
                 return 0;
             }
         }
+        case AST_CAST: {
+            /* `(float)11.1`, `(F64)3`, `(int)2.5` */
+            double v = eval(ast->operand, _ok);
+            AstType *t = ast->type;
+            if (t && astIsFloatType(t)) {
+                return t->size == 4 ? (double)(float)v : v;
+            }
+            if (t && astIsIntType(t) && t->size == 8) {
+                return t->issigned ? (double)(s64)v : (double)(u64)v;
+            }
+            if (t && astIsIntType(t) && t->size == 4) {
+                return t->issigned ? (double)(s32)v : (double)(u32)v;
+            }
+            *_ok = 0;
+            return 0;
+        }
         case AST_UNOP: {
             switch (ast->unop) {
                 case AST_UN_OP_PLUS:  return +eval(ast->operand, _ok);

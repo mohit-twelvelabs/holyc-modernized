@@ -259,6 +259,28 @@ static AstType *parseCDeclaratorInternal(Cctrl *cc, AstType *type,
     return parseDeclSuffixes(cc, type, NULL);
 }
 
+/* Should the declarator ahead be read as C reads it? Always in C. In
+ * HolyC only where HolyC's own syntax has nothing to offer: it reads
+ * `(*name)(params)`, `(*name[2])(params)` and `(*)(params)` itself,
+ * and any other declarator in parentheses - `(*rows)[3]`,
+ * `(**fp)(I32)`, `(*Pick(I32 i))(I32)` - would be a syntax error. */
+int parseWantsCDeclarator(Cctrl *cc) {
+    if (cc->flags & CCTRL_C_SOURCE) return 1;
+    int i = 0;
+    Lexeme *t = cctrlTokenPeekAhead(cc, 0);
+    while (tokenPunctIs(t, '*')) t = cctrlTokenPeekAhead(cc, ++i);
+    if (!tokenPunctIs(t, '(')) return 0;
+    Lexeme *star = cctrlTokenPeekAhead(cc, i + 1);
+    if (!tokenPunctIs(star, '*')) return 1;
+    Lexeme *name = cctrlTokenPeekAhead(cc, i + 2);
+    Lexeme *after = cctrlTokenPeekAhead(cc, i + 3);
+    if (tokenPunctIs(name, ')')) return !tokenPunctIs(after, '(');
+    if (!name || name->tk_type != TK_IDENT) return 1;
+    if (tokenPunctIs(after, '[')) return 0;
+    if (!tokenPunctIs(after, ')')) return 1;
+    return !tokenPunctIs(cctrlTokenPeekAhead(cc, i + 4), '(');
+}
+
 /* A C declarator over `base` (pointers not yet read). `*name` gets the
  * declared name, or NULL for an abstract declarator; `*fn_params`, if
  * asked for, the parameters when the name is declared a function. */
@@ -303,6 +325,7 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
     cctrlTokenRewind(cc);
     
     while (1) {
+        Lexeme *dname = NULL;
         pname = cctrlTokenPeek(cc);
 
         /* `extern "c" ...` spells C's `...` in HolyC: a definition,
@@ -356,8 +379,8 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
         if (cc->flags & CCTRL_C_SOURCE) {
             /* Every C parameter shape through the one declarator:
              * `int x[static 5]`, `int (*)[3]`, `int (int)`, `char **` */
-            Lexeme *dname;
             type = parseCDeclarator(cc, parseDeclSpec(cc), &dname, NULL);
+c_param:
             if (!dname && arg_count == 0 && type->kind == AST_TYPE_VOID &&
                 tokenPunctIs(cctrlTokenPeek(cc), terminator)) {
                 cctrlTokenGet(cc);
@@ -414,6 +437,11 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
         int pinned_kind;
         AoStr *pinned_reg;
         parseRegModifier(cc, &pinned_kind, &pinned_reg);
+        if (pinned_kind == LVAR_AUTO && parseWantsCDeclarator(cc)) {
+            /* `I32 (**fp)(I32)`: no HolyC spelling, read it as C does */
+            type = parseCDeclarator(cc, type, &dname, NULL);
+            goto c_param;
+        }
         pname = cctrlTokenGet(cc);
         if (pname == NULL) {
             cctrlRaiseException(cc,
@@ -728,8 +756,9 @@ Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
 AstType *parseTypeName(Cctrl *cc) {
     AstType *type = parseDeclSpec(cc);
     Lexeme *peek = cctrlTokenPeek(cc);
-    if ((cc->flags & CCTRL_C_SOURCE) &&
-        (tokenPunctIs(peek, '(') || tokenPunctIs(peek, '[')))
+    if (((cc->flags & CCTRL_C_SOURCE) &&
+         (tokenPunctIs(peek, '(') || tokenPunctIs(peek, '['))) ||
+        (tokenPunctIs(peek, '(') && parseWantsCDeclarator(cc)))
     {
         /* Any abstract declarator: `int (*)[3]`, `int (*(*)(void))(int)` */
         Lexeme *name;
@@ -2207,9 +2236,14 @@ Ast *parseTernary(Cctrl *cc, Ast *cond) {
  * evaluate a, then b, and the value is b's. HolyC has no comma
  * operator - a `,` there ends the expression for the caller to handle */
 Ast *parseCommaExpr(Cctrl *cc) {
+    return parseCommaExprIf(cc, cc->flags & CCTRL_C_SOURCE);
+}
+
+/* `allow`: take a `,` as the comma operator. HolyC does inside
+ * parentheses, `(a++, b++)`, where a `,` means nothing else */
+Ast *parseCommaExprIf(Cctrl *cc, int allow) {
     Ast *e = parseExpr(cc, 16);
-    if (!e || !(cc->flags & CCTRL_C_SOURCE) ||
-        !tokenPunctIs(cctrlTokenPeek(cc), ',')) {
+    if (!e || !allow || !tokenPunctIs(cctrlTokenPeek(cc), ',')) {
         return e;
     }
     List *parts = listNew();
@@ -2287,6 +2321,19 @@ Ast *parseExpr(Cctrl *cc, int prec) {
             }
             LHS = call;
             continue;
+        }
+
+        if (tokenPunctIs(tok,'(')) {
+            /* HolyC's postfix cast `x(I64)` always names a type. Anything
+             * else in the parentheses calls: `(*fp)(v)`, `tab[1](3)` */
+            Lexeme *next = cctrlTokenPeek(cc);
+            if (next && !parseIsTypeStart(cc, next)) {
+                Ast *call = parseCallValue(cc, LHS);
+                if (call) {
+                    LHS = call;
+                    continue;
+                }
+            }
         }
 
         if (tokenPunctIs(tok,'(')) {
@@ -2704,7 +2751,7 @@ Ast *parseUnaryExpr(Cctrl *cc) {
             }
             return astCast(operand, type);
         }
-        ast = parseCommaExpr(cc);
+        ast = parseCommaExprIf(cc, 1);
         cctrlTokenExpect(cc,')');
         return ast;
     }

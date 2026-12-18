@@ -6,10 +6,12 @@
 Ast *parseUnaryExpr(Cctrl *cc);
 Ast *parseExpr(Cctrl *cc, int prec);
 Ast *parseCommaExpr(Cctrl *cc);
+Ast *parseCommaExprIf(Cctrl *cc, int allow);
 Ast *parseTernary(Cctrl *cc, Ast *cond);
 int parseIsTypeStart(Cctrl *cc, Lexeme *tok);
 AstType *parseTypeName(Cctrl *cc);
 AstType *parseMakePointerType(AstType *type);
+int parseWantsCDeclarator(Cctrl *cc);
 AstType *parseCDeclarator(Cctrl *cc, AstType *base, Lexeme **name,
                           Vec **fn_params);
 AstType *parseCAdjustParamType(AstType *type);
