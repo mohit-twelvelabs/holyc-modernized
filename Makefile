@@ -5,7 +5,7 @@ CFLAGS         ?= '-Wextra -Wall -Wpedantic'
 
 default: all
 
-.PHONY: all unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test check machine-test lsp-test
+.PHONY: baptize-test all unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test check machine-test lsp-test
 
 # To add sqlite3 support add -DHCC_LINK_SQLITE3=1 to the below like so:
 #```
@@ -64,9 +64,15 @@ corpus-test:
 libs-test:
 	./src/tests/libs/run.sh
 
+# Baptize, C to HolyC: each cdiff test and passing corpus test is
+# converted, and the HolyC must behave as the C does (-jit, AOT, -O).
+# Fails on a regression against src/tests/baptize/known-failures.txt.
+baptize-test:
+	./src/tests/baptize/run.sh
+
 # Everything hermetic. corpus-test and libs-test fetch once over the
 # network, then reuse ./build.
-check: unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test
+check: unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test baptize-test
 	./src/tests/run.sh --cflags=-O
 
 # The assembler, encoders and machine IR, tested on their own.

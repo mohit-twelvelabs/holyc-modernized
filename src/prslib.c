@@ -591,6 +591,11 @@ static AstType *parseTagType(Cctrl *cc, Lexeme *kw) {
             AoStr *tag = aoStrDupRaw(peek->start, peek->len);
             t = astClassType(NULL, tag, 0, 0);
             if (is_union) t->kind = AST_TYPE_UNION;
+            /* `struct S *p;` before (or without) a definition: the tag
+             * is declared here */
+            t->line = peek->line;
+            t->col = peek->col;
+            t->file_id = ast_file_hint;
             mapAdd(env, tag->data, t);
         }
         return t;

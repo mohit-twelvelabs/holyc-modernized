@@ -425,7 +425,9 @@ char *transpileGetFunctionSub(char *name, int len) {
 }
 
 static void transpileEndStmt(AoStr *str) {
-    if (str->data[str->len-1] != '\n' && str->data[str->len-2] != ';' && str->data[str->len-2] != '}') {
+    char last = str->data[str->len-1], prev = str->data[str->len-2];
+    /* `})` closes a statement expression, which still needs its `;` */
+    if (last != '\n' && prev != ';' && (prev != '}' || last == ')')) {
         aoStrCatLen(str,str_lit(";\n"));
     }
 }
@@ -1065,6 +1067,34 @@ void transpileAstInternal(Ast *ast, TranspileCtx *ctx, s64 *indent) {
     }
 
     case AST_SEQ: {
+        /* Holding a statement - a labelled statement `again: n++;` or a
+         * statement expression - it is GNU C's `({ ...; })` */
+        int has_stmt = 0;
+        listForEach(ast->stms) {
+            switch (((Ast *)it->value)->kind) {
+                case AST_DECL: case AST_IF: case AST_FOR: case AST_WHILE:
+                case AST_DO_WHILE: case AST_SWITCH: case AST_RETURN:
+                case AST_COMPOUND_STMT: case AST_JUMP: case AST_GOTO:
+                case AST_LABEL: case AST_BREAK: case AST_CONTINUE:
+                    has_stmt = 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (has_stmt) {
+            aoStrCatFmt(buf, "({\n");
+            *indent += 4;
+            listForEach(ast->stms) {
+                aoStrRepeatChar(buf, ' ', *indent);
+                transpileAstInternal((Ast *)it->value, ctx, indent);
+                transpileEndStmt(buf);
+            }
+            *indent -= 4;
+            aoStrRepeatChar(buf, ' ', *indent);
+            aoStrCatFmt(buf, "})");
+            break;
+        }
         saved_indent = *indent;
         *indent = 0;
         aoStrCatFmt(buf, "(");

@@ -11,6 +11,7 @@
  * copied as written: hcc reads C headers with C's rules, from HolyC too.
  * Macros, enum names and comments do not survive; they were gone once the
  * file was parsed. */
+#include <ctype.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -39,12 +40,38 @@ typedef struct Bap {
     int anon;
     int lvl;         /* how tightly the last expression printed binds */
     int line;        /* source line of the statement being printed */
+    int indent;      /* indentation of the statement being printed */
     Map *late_init;  /* global name -> initialiser hcc runs at startup */
     Map *literals;   /* __literalN -> its declaration (file-scope (T){}) */
     const char *infile;
 } Bap;
 
 static AoStr *bapExpr(Bap *b, Ast *ast);
+
+/* Can only stand as a statement, never as an expression */
+static int bapIsStmtKind(int kind) {
+    switch (kind) {
+        case AST_DECL: case AST_IF: case AST_FOR: case AST_WHILE:
+        case AST_DO_WHILE: case AST_SWITCH: case AST_RETURN:
+        case AST_COMPOUND_STMT: case AST_JUMP: case AST_GOTO:
+        case AST_LABEL: case AST_BREAK: case AST_CONTINUE:
+        case AST_CASE: case AST_DEFAULT: case AST_ASM_STMT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* A sequence holding a statement came from a GNU statement expression,
+ * `({ int t = f(); t + 1; })`, which HolyC has too */
+static int bapIsStmtExpr(Ast *ast) {
+    if (ast->kind != AST_SEQ || ast->bf_update) return 0;
+    listForEach(ast->stms) {
+        Ast *st = it->value;
+        if (st && bapIsStmtKind(st->kind)) return 1;
+    }
+    return 0;
+}
 
 /* Nothing is guessed: what cannot be converted stops the conversion */
 __attribute__((noreturn, format(printf, 3, 4)))
@@ -765,6 +792,27 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             return aoStrPrintf("%s ? %s : %s", c->data, th->data, el->data);
         }
         case AST_SEQ: {
+            if (bapIsStmtExpr(ast)) {
+                /* The last statement is the value: print it even when
+                 * it does nothing else */
+                int saved = b->indent;
+                AoStr *out = aoStrPrintf("({\n");
+                listForEach(ast->stms) {
+                    Ast *st = it->value;
+                    if (it->next == ast->stms && !bapIsStmtKind(st->kind) &&
+                        ast->type && ast->type->kind != AST_TYPE_VOID) {
+                        aoStrCatRepeat(out, " ", saved + 4);
+                        aoStrCatPrintf(out, "%s;\n", bapExpr(b, st)->data);
+                    } else {
+                        bapStmt(b, out, st, saved + 4);
+                    }
+                }
+                b->indent = saved;
+                aoStrCatRepeat(out, " ", saved + 2);
+                aoStrCatPrintf(out, "})");
+                b->lvl = LV_POSTFIX;
+                return out;
+            }
             /* HolyC has the comma operator only inside parentheses */
             AoStr *out = aoStrPrintf("(");
             int i = 0;
@@ -861,6 +909,7 @@ static void bapCaseStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
 static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
     if (!ast) return;
     if (ast->line > 0) b->line = ast->line;
+    b->indent = indent;
     switch (ast->kind) {
         case AST_COMPOUND_STMT:
             bapIndent(out, indent - 2);
@@ -1016,16 +1065,33 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
             /* FALLTHROUGH */
         default: {
             if (ast->kind == AST_SEQ && !ast->bf_update) {
-                /* `a++, b++;` is two statements */
+                /* `a++, b++;` is two statements, and so is `again: n++;`.
+                 * A statement expression declaring something keeps its
+                 * own scope */
+                int has_decl = 0;
                 listForEach(ast->stms) {
-                    bapStmt(b, out, it->value, indent);
+                    Ast *st = it->value;
+                    if (st && st->kind == AST_DECL) has_decl = 1;
                 }
-                return;
+                if (!has_decl) {
+                    listForEach(ast->stms) {
+                        bapStmt(b, out, it->value, indent);
+                    }
+                    return;
+                }
             }
             AoStr *e = bapExpr(b, ast);
             if (e->len) {
                 bapIndent(out, indent);
-                aoStrCatPrintf(out, "%s;\n", e->data);
+                /* HolyC prints a statement that starts with a string and
+                 * rejects one that starts with a number */
+                char c0 = e->data[0];
+                if (isdigit((unsigned char)c0) || c0 == '"' || c0 == '\'' ||
+                    c0 == '.') {
+                    aoStrCatPrintf(out, "(%s);\n", e->data);
+                } else {
+                    aoStrCatPrintf(out, "%s;\n", e->data);
+                }
             }
             return;
         }
@@ -1172,6 +1238,19 @@ AoStr *baptize(Cctrl *cc, const char *infile) {
             if (mapGet(b.literals, name)) continue;
             setAdd(seen, name);
             aoStrCatPrintf(body, "%s;\n\n", bapDeclStmt(&b, ast)->data);
+        }
+    }
+
+    /* Every class and union the file defines, used or not, and those
+     * met only through a pointer (`s->f2` needs `S2` whole) */
+    Map *tag_maps[2] = {cc->clsdefs, cc->uniondefs};
+    for (int m = 0; m < 2; ++m) {
+        if (!tag_maps[m]) continue;
+        MapIter mi;
+        mapIterInit(tag_maps[m], &mi);
+        while (mapIterNext(&mi)) {
+            AstType *t = mi.node->value;
+            if (t && t->file_id == b.file_id) bapDefine(&b, t);
         }
     }
 

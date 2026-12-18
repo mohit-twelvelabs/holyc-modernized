@@ -1425,6 +1425,25 @@ static Ast *parseIfClause(Cctrl *cc, char *term_out) {
     return clause;
 }
 
+/* The body of an `if`, `else` or loop. `while (i--) again: n++;`: a
+ * label is not a statement on its own, the one after it belongs to the
+ * body too. Kept as a sequence, label first */
+static Ast *parseBodyStatement(Cctrl *cc) {
+    Ast *body = parseStatement(cc);
+    if (!body || body->kind != AST_LABEL) return body;
+    Lexeme *peek = cctrlTokenPeek(cc);
+    if (!peek || tokenPunctIs(peek, '}') || tokenKwIs(peek, KW_CASE) ||
+        tokenKwIs(peek, KW_DEFAULT)) {
+        return body;
+    }
+    Ast *next = parseBodyStatement(cc);
+    if (!next) return body;
+    List *both = astListNew();
+    listAppend(both, body);
+    listAppend(both, next);
+    return astSeq(both, ast_void_type);
+}
+
 Ast *parseIfStatement(Cctrl *cc) {
     cctrlTokenExpect(cc,'(');
 
@@ -1461,7 +1480,7 @@ Ast *parseIfStatement(Cctrl *cc) {
                 lexemeTypeToString(peek->tk_type), peek->len, peek->start);
     }
 
-    Ast *then = parseStatement(cc);
+    Ast *then = parseBodyStatement(cc);
     Lexeme *tok = cctrlTokenGet(cc);
     Ast *els = NULL;
 
@@ -1473,7 +1492,7 @@ Ast *parseIfStatement(Cctrl *cc) {
             cctrlRaiseException(cc,"Unexpected %s `%.*s` while parsing else body",
                     lexemeTypeToString(epeek->tk_type), epeek->len, epeek->start);
         }
-        els = parseStatement(cc);
+        els = parseBodyStatement(cc);
     } else {
         cctrlTokenRewind(cc);
     }
@@ -1545,7 +1564,7 @@ Ast *parseDesugarArrayLoop(Cctrl *cc, Ast *iteratee, Ast *static_array) {
     Ast *step = astUnaryOperator(astTypeCopy(ast_int_type),AST_UN_OP_PRE_INC,counter_var);
 
     cctrlTokenExpect(cc,')');
-    Ast *forbody = parseStatement(cc);
+    Ast *forbody = parseBodyStatement(cc);
     listPrepend(forbody->stms,iterator);
     return astFor(counter,cond,step,forbody,NULL,NULL,NULL);
 }
@@ -1600,7 +1619,7 @@ Ast *parseCreateForRange(Cctrl *cc, Ast *iteratee,
             );
     Ast *step = astUnaryOperator(astTypeCopy(ast_int_type),AST_UN_OP_PRE_INC,counter_var);
     cctrlTokenExpect(cc,')');
-    Ast *forbody = parseStatement(cc);
+    Ast *forbody = parseBodyStatement(cc);
     listPrepend(forbody->stms,iterator);
     return astFor(counter,cond,step,forbody,NULL,NULL,NULL);
 }
@@ -1774,7 +1793,7 @@ Ast *parseForStatement(Cctrl *cc) {
         cctrlRaiseException(cc,"Unexpected %s `%.*s` while parsing for loop body", 
                 lexemeTypeToString(peek->tk_type), peek->len, peek->start);
     }
-    forbody = parseStatement(cc);
+    forbody = parseBodyStatement(cc);
     /* Go back up */
     cc->localenv = cc->localenv->parent;
     cc->tmp_loop_begin = prev_begin;
@@ -1809,7 +1828,7 @@ Ast *parseWhileStatement(Cctrl *cc) {
                 lexemeTypeToString(peek->tk_type), peek->len, peek->start);
     }
 
-    whilebody = parseStatement(cc);
+    whilebody = parseBodyStatement(cc);
     cc->localenv = cc->localenv->parent;
     cc->tmp_loop_begin = prev_begin;
     cc->tmp_loop_end = prev_end;
@@ -1844,7 +1863,7 @@ Ast *parseDoWhileStatement(Cctrl *cc) {
     }
 
 
-    whilebody = parseStatement(cc);
+    whilebody = parseBodyStatement(cc);
     
     tok = cctrlTokenGet(cc);
 
@@ -2207,6 +2226,17 @@ Ast *parseStatement(Cctrl *cc) {
                     goto static_named;
                 }
                 type = parseFullType(cc);
+                if (parseWantsCDeclarator(cc)) {
+                    /* `static I32 (*sp)[3];`: no HolyC spelling */
+                    Lexeme *dname;
+                    type = parseCDeclarator(cc, type, &dname, NULL);
+                    if (!dname) {
+                        cctrlRaiseException(cc,"Expected a name after `static`");
+                    }
+                    static_fnptr_name = *dname;
+                    tok = &static_fnptr_name;
+                    goto static_named;
+                }
                 tok = cctrlTokenGet(cc);
 
                 if (tokenPunctIs(tok,'(') &&
