@@ -145,6 +145,20 @@ static AoStr *bapTypedefName(Bap *b, AstType *t) {
     return NULL;
 }
 
+/* One C type can be several AstTypes - a copy is made to qualify it -
+ * but every copy shares the field map. An incomplete copy (made before
+ * the definition) is the tag's type */
+static void *bapKey(Bap *b, AstType *t) {
+    if (!bapIsAggregate(t)) return t;
+    if (!t->fields && t->clsname) {
+        Map *m = t->kind == AST_TYPE_UNION ? b->cc->uniondefs
+                                           : b->cc->clsdefs;
+        AstType *full = m ? mapGet(m, t->clsname->data) : NULL;
+        if (full && full->fields) t = full;
+    }
+    return t->fields ? (void *)t->fields : (void *)t;
+}
+
 static int bapNameTaken(Bap *b, const char *name) {
     Cctrl *cc = b->cc;
     if (setHas(b->names_used, (void *)name)) return 1;
@@ -161,8 +175,8 @@ static void bapDefine(Bap *b, AstType *t) {
     while (t && (t->kind == AST_TYPE_ARRAY)) t = t->ptr;
     if (!bapIsAggregate(t) || !t->fields) return;
     if (t->file_id != b->file_id) return; /* from a header */
-    if (setHas(b->defined, t)) return;
-    setAdd(b->defined, t);
+    if (setHas(b->defined, bapKey(b, t))) return;
+    setAdd(b->defined, bapKey(b, t));
     AoStr *name = bapTypeName(b, t);
 
     /* Members held by value must be complete first */
@@ -243,7 +257,7 @@ static void bapFields(Bap *b, AoStr *out, AstType *cls, Set *seen, int indent) {
 }
 
 static AoStr *bapTypeName(Bap *b, AstType *t) {
-    AoStr *name = mapGet(b->type_names, t);
+    AoStr *name = mapGet(b->type_names, bapKey(b, t));
     if (name) return name;
     if (t->clsname) {
         name = aoStrDup(t->clsname);
@@ -256,7 +270,7 @@ static AoStr *bapTypeName(Bap *b, AstType *t) {
         name = aoStrPrintf("%s_t", name->data);
     }
     setAdd(b->names_used, strdup(name->data));
-    mapAdd(b->type_names, t, name);
+    mapAdd(b->type_names, bapKey(b, t), name);
     return name;
 }
 
@@ -314,9 +328,10 @@ static AoStr *bapDecl(Bap *b, AstType *t, const char *inner) {
         case AST_TYPE_CLASS:
         case AST_TYPE_UNION: {
             AoStr *name = bapTypeName(b, t);
-            if (t->file_id == b->file_id && !setHas(b->defined, t) &&
-                !setHas(b->declared, t)) {
-                setAdd(b->declared, t);
+            if (t->file_id == b->file_id &&
+                !setHas(b->defined, bapKey(b, t)) &&
+                !setHas(b->declared, bapKey(b, t))) {
+                setAdd(b->declared, bapKey(b, t));
                 aoStrCatPrintf(b->fwd, "%s %s;\n",
                         t->kind == AST_TYPE_UNION ? "union" : "class",
                         name->data);

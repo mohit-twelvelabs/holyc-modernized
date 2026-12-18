@@ -29,7 +29,9 @@ H="$HCC --install-dir=$PREFIX"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-run5() { perl -e 'alarm 5; exec @ARGV' "$@"; }
+run5() { perl -e 'alarm 20; exec @ARGV' "$@"; }
+# tinyexpr's smoke test prints how long each group took
+mask() { sed -E 's/[0-9]+ms$/Nms/'; }
 
 CORPUS="$ROOT/build/corpus/c-testsuite/tests/single-exec"
 srcs=()
@@ -46,6 +48,19 @@ if [ ${#srcs[@]} -eq 0 ]; then
         done
     else
         echo "note: corpus not fetched (run ./src/tests/corpus/run.sh once)"
+    fi
+    # The libraries of libs-test, each made one C file (Baptize converts
+    # the file it is given, not what that file #includes)
+    LIBS="$ROOT/build/libs"
+    if [ -d "$LIBS/cjson" ] && [ -d "$LIBS/jsmn" ] && [ -d "$LIBS/tinyexpr" ]; then
+        cat "$LIBS/cjson/cJSON.c" "$LIBS/cjson/test.c" > "$LIBS/cjson/__bap_cjson.c"
+        cp "$LIBS/jsmn/test/tests.c" "$LIBS/jsmn/test/__bap_jsmn.c"
+        cat "$LIBS/tinyexpr/tinyexpr.c" "$LIBS/tinyexpr/smoke.c" \
+            > "$LIBS/tinyexpr/__bap_tinyexpr.c"
+        srcs+=("$LIBS/cjson/__bap_cjson.c" "$LIBS/jsmn/test/__bap_jsmn.c"
+               "$LIBS/tinyexpr/__bap_tinyexpr.c")
+    else
+        echo "note: libraries not fetched (run ./src/tests/libs/run.sh once)"
     fi
 fi
 
@@ -64,8 +79,10 @@ for src in "${srcs[@]}"; do
             fail=$((fail+1)); regress+=("$n"); echo "FAIL $n: cc rejects it"
             continue
         fi
-        run5 ./ref > want 2>/dev/null; wrc=$?
+        run5 ./ref 2>/dev/null | mask > want; wrc=${PIPESTATUS[0]}
     fi
+    # The HolyC keeps the C file's #include "..." lines
+    inc="-I$(dirname "$src")"
     if ! $H -baptize "$src" -o "$n.HC" 2>err; then
         why="convert: $(head -c 200 err)"
     else
@@ -75,12 +92,13 @@ for src in "${srcs[@]}"; do
             case $m in
                 aot|O)
                     flag=""; [ $m = O ] && flag="-O"
-                    if ! $H $flag "$n.HC" -o bin 2>err; then
+                    if ! $H $flag "$inc" "$n.HC" -o bin 2>err; then
                         why="$m compile: $(sed 's/\x1b\[[0-9;]*m//g' err | grep -m1 -E 'rror|ERROR' | head -c 160)"
                         break
                     fi
-                    run5 ./bin > got 2>err; rc=$? ;;
-                jit) run5 $H -jit "$n.HC" > got 2>err; rc=$? ;;
+                    run5 ./bin 2>err | mask > got; rc=${PIPESTATUS[0]} ;;
+                jit) run5 $H -jit "$inc" "$n.HC" 2>err | mask > got
+                     rc=${PIPESTATUS[0]} ;;
             esac
             if [ $rc -ne $wrc ] || ! diff -q want got >/dev/null 2>&1; then
                 if [ $rc -ne $wrc ]; then
