@@ -1,0 +1,10 @@
+# TinyExpr: a recursive-descent math expression evaluator
+name    = tinyexpr
+version = 1.0.0
+about   = math expression parser and evaluator
+source  = https://github.com/codeplea/tinyexpr.git
+pin     = ba2e32bbcc2d1e644a7e132d24c2f542821cabe0
+c       = tinyexpr.c
+test    = smoke.c
+# its smoke test prints how long each group took
+mask    = [0-9]+ms$

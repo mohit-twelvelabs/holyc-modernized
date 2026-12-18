@@ -5,7 +5,7 @@ CFLAGS         ?= '-Wextra -Wall -Wpedantic'
 
 default: all
 
-.PHONY: baptize-test all unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test check machine-test lsp-test
+.PHONY: ark-test baptize-test all unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test check machine-test lsp-test
 
 # To add sqlite3 support add -DHCC_LINK_SQLITE3=1 to the below like so:
 #```
@@ -59,8 +59,9 @@ interop-test:
 corpus-test:
 	./src/tests/corpus/run.sh
 
-# cJSON, jsmn and tinyexpr at pinned commits (fetched into ./build/libs),
-# each test program's output compared with the C compiler's build.
+# The Covenants in ./covenants (cJSON, jsmn, tinyexpr at pinned commits,
+# fetched once into ./build/ark-home): `ark judge` compares each test
+# program's output under hcc with the C compiler's build.
 libs-test:
 	./src/tests/libs/run.sh
 
@@ -70,9 +71,14 @@ libs-test:
 baptize-test:
 	./src/tests/baptize/run.sh
 
+# Ark, the package tool, on local fixtures: new, build, run, uses,
+# judge, baptize, and judge failing when hcc and cc disagree.
+ark-test:
+	./src/tests/ark/run.sh
+
 # Everything hermetic. corpus-test and libs-test fetch once over the
 # network, then reuse ./build.
-check: unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test baptize-test
+check: unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test baptize-test ark-test
 	./src/tests/run.sh --cflags=-O
 
 # The assembler, encoders and machine IR, tested on their own.

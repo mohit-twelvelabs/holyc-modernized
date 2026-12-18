@@ -49,22 +49,27 @@ if [ ${#srcs[@]} -eq 0 ]; then
     else
         echo "note: corpus not fetched (run ./src/tests/corpus/run.sh once)"
     fi
-    # The libraries of libs-test, each made one C file (Baptize converts
-    # the file it is given, not what that file #includes)
-    LIBS="$ROOT/build/libs"
-    if [ -d "$LIBS/cjson" ] && [ -d "$LIBS/jsmn" ] && [ -d "$LIBS/tinyexpr" ]; then
-        cat "$LIBS/cjson/cJSON.c" "$LIBS/cjson/test.c" > "$LIBS/cjson/__bap_cjson.c"
-        cp "$LIBS/jsmn/test/tests.c" "$LIBS/jsmn/test/__bap_jsmn.c"
-        cat "$LIBS/tinyexpr/tinyexpr.c" "$LIBS/tinyexpr/smoke.c" \
-            > "$LIBS/tinyexpr/__bap_tinyexpr.c"
-        srcs+=("$LIBS/cjson/__bap_cjson.c" "$LIBS/jsmn/test/__bap_jsmn.c"
-               "$LIBS/tinyexpr/__bap_tinyexpr.c")
-    else
-        echo "note: libraries not fetched (run ./src/tests/libs/run.sh once)"
-    fi
 fi
 
 pass=0; fail=0; regress=(); fixed=()
+# The libraries of libs-test, through Ark: each package's C made one
+# file, baptized, and that HolyC judged against cc (AOT, -O, -jit)
+if [ $# -eq 0 ]; then
+    . "$ROOT/src/tests/ark-env.sh"
+    for n in $(ark_covenants); do
+        known=0; grep -qx "$n" "$HERE/known-failures.txt" 2>/dev/null && known=1
+        if "$ARK" baptize --judge "$n" > "$TMP/ark.out" 2>&1; then
+            pass=$((pass+1)); [ $known -eq 1 ] && fixed+=("$n")
+        else
+            fail=$((fail+1))
+            [ $known -eq 0 ] && regress+=("$n")
+            if [ $VERBOSE -eq 1 ] || [ $known -eq 0 ]; then
+                grep -m3 -A3 FAIL "$TMP/ark.out"
+            fi
+        fi
+    done
+fi
+
 cd "$TMP"
 for src in "${srcs[@]}"; do
     n="$(basename "$src" .c)"

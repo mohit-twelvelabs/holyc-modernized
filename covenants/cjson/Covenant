@@ -1,0 +1,8 @@
+# cJSON: an ultralightweight JSON parser in ANSI C
+name    = cjson
+version = 1.7.18
+about   = JSON parser in ANSI C
+source  = https://github.com/DaveGamble/cJSON.git
+pin     = 6d9f2443ab071f86e5d9b43025a40929ec41c46c
+c       = cJSON.c
+test    = test.c

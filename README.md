@@ -302,9 +302,58 @@ When the C file `#define`s something before an `#include`, such as
 `#define X_IMPLEMENTATION`, those lines go verbatim into a C header beside
 the output, `file.baptize.h`, which the HolyC includes. A construct it cannot
 express yet is an error naming the line. `src/tests/baptize/run.sh` checks
-the output against the C compiler's on 240+ programs, cJSON, jsmn and
-tinyexpr included; outside those, compare a converted program's output
-with the original's before relying on it.
+the output against the C compiler's on 240+ programs, and `ark baptize
+--judge` does the same for cJSON, jsmn, tinyexpr and zlib, a HolyC file
+per C file. A header the C file `#include`s after its own code has begun
+(zlib's `crc32.h` tables) is converted with that code. Outside those,
+compare a converted program's output with the original's before relying
+on it.
+
+## Ark: packages
+`ark`, installed beside `hcc`, builds packages. It is written in HolyC
+(`src/ark/ark.HC`). A package is a directory with a `Covenant`, a short
+text file of `key = value` lines:
+
+```
+name    = cjson
+version = 1.7.18
+source  = https://github.com/DaveGamble/cJSON.git
+pin     = 6d9f2443ab071f86e5d9b43025a40929ec41c46c
+c       = cJSON.c
+test    = test.c
+```
+
+`c` and `holyc` list the sources and `test` the program `ark run` and
+`ark judge` build. `include` lists `-I` directories (the default is the
+source root), `defines` `-D` names, `clibs` linker arguments, and `uses`
+the packages it builds on. A `uses` entry is a registry name or a path
+relative to the Covenant. A `source` needs a `pin` (a commit), so every
+build is the same. `mask` is a `sed -E` pattern blanked in judged output
+(timings), and `timeout` is in seconds. An indented line continues the
+value above it. An unknown key is an error.
+
+Ark never runs a package's own build scripts. hcc compiles each C file
+to its own object, with its package's defines, and links them into the
+program it compiles last: the test, or a root that `#include`s every
+HolyC file, as TempleOS builds a program. Under `-jit` the objects are
+loaded as one shared library. zlib's 15 files build this way.
+
+```
+ark new psalm                 # psalm/Covenant and psalm/Main.HC
+ark run psalm -- a b          # under hcc -jit
+ark build psalm -O            # psalm/build/psalm
+ark judge cjson               # cc vs hcc -jit, AOT and -O must agree
+ark baptize --judge cjson     # the C as one HolyC file, judged the same
+```
+
+A HolyC program uses a C library by naming it: with `uses = cjson` in its
+Covenant, `#include "cJSON.h"` and calls to `cJSON_Parse` work from
+`Main.HC`. Fetched sources and builds go in `$ARK_HOME` (default
+`~/.ark`). Named packages come from `<prefix>/share/ark/covenants`
+(`$ARK_REGISTRY`), which `./covenants` installs to. `$ARK_HCC` and
+`$ARK_CC` choose the compilers (`$ARK_CC` also links the shared library
+for `-jit`). `make libs-test` judges every Covenant there, and
+`make ark-test` tests Ark itself.
 
 ## Bugs
 Please open an issue on [github](https://github.com/Jamesbarford/holyc-lang/issues)

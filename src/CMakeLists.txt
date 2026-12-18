@@ -184,3 +184,17 @@ if (DEFINED HCC_LINK_SQLITE3)
 else()
   install(CODE "execute_process(COMMAND \"${HCC_PATH}\" -fPIC -lib tos ${CMAKE_SOURCE_DIR}/holyc-lib/all.HC WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/libtos-install)")
 endif()
+
+# Ark, the package tool (ark/ark.HC), is HolyC: built by the hcc and
+# against the libtos just installed. Its registry of Covenants goes to
+# <prefix>/share/ark/covenants, where it looks for named packages.
+install(CODE "
+  execute_process(COMMAND \"${HCC_PATH}\" ${CMAKE_SOURCE_DIR}/ark/ark.HC
+                          -o \"${CMAKE_INSTALL_PREFIX}/bin/ark\"
+                  WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/libtos-install
+                  RESULT_VARIABLE ark_rc)
+  if (NOT ark_rc EQUAL 0)
+    message(FATAL_ERROR \"hcc could not build ark\")
+  endif()")
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/../covenants/
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/share/ark/covenants)

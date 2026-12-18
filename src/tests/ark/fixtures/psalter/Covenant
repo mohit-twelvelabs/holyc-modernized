@@ -1,0 +1,9 @@
+# A C library with its own test program
+name    = psalter
+version = 1.0.0
+c       = psalter.c
+test    = test/psalter_test.c
+include = include
+# both must reach cc and hcc, or psalm 150 is missing
+defines = PSALTER_PRAISE
+          PSALTER_LOUD
