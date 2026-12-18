@@ -277,11 +277,25 @@ with a raw string. See `./src/repl.c` for some built in functions.
   would. See [here](https://holyc-lang.com/docs/language-spec/learn-functions) for examples.
 - `#link` for shared objects and libraries, useful to be able to use things like
    curl, psql etc... in the JIT, repl and AOT.
+- `extern "c" ...` as the last parameter is C's `...` rather than HolyC's
+  `argc`/`argv` one: the extra arguments are passed the platform C way and
+  `<stdarg.h>` walks them. It works for definitions, prototypes and function
+  pointer types, so `I32 (*pf)(U8 *fmt, extern "c" ...) = &printf;` calls
+  `printf` correctly.
 
 ## Experimental Transpiler
 A transpiler can be invoked using `hcc -transpile <file>.HC`, it is best effort 
 however can handle most cases, including assembly. Comments are not preserved
 and some if conditions will require brackets to work correctly
+
+## Baptize: C to HolyC
+`hcc -baptize file.c -o file.HC` converts a C file to HolyC that hcc
+compiles and runs with the same result. It prints the program hcc parsed,
+not the source text: C's integer conversions become explicit casts, and
+`struct`s and `union`s become `class`es and `union`s. Macros, comments,
+`enum` and `typedef` names do not survive (their values do), and
+`#include`d headers stay C, which HolyC can include. A construct it cannot
+express yet is an error naming the line, never silently wrong output.
 
 ## Bugs
 Please open an issue on [github](https://github.com/Jamesbarford/holyc-lang/issues)

@@ -305,8 +305,24 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
     while (1) {
         pname = cctrlTokenPeek(cc);
 
+        /* `extern "c" ...` spells C's `...` in HolyC: a definition,
+         * prototype or function pointer type that takes its extra
+         * arguments the platform C way (what `...` means in a C file) */
+        int c_ellipsis = cctrlCVariadicABI(cc);
+        if (pname && pname->tk_type == TK_KEYWORD && pname->i64 == KW_EXTERN) {
+            Lexeme *abi = cctrlTokenPeekBy(cc, 1);
+            Lexeme *dots = cctrlTokenPeekBy(cc, 2);
+            if (abi && abi->tk_type == TK_STR && abi->len == 1 &&
+                abi->start[0] == 'c' && tokenPunctIs(dots, TK_ELLIPSIS)) {
+                cctrlTokenGet(cc);
+                cctrlTokenGet(cc);
+                pname = cctrlTokenPeek(cc);
+                c_ellipsis = cc->target == TARGET_AARCH64_APPLE_DARWIN;
+            }
+        }
+
         /* VarArgs */
-        if (tokenPunctIs(pname, TK_ELLIPSIS) && cctrlCVariadicABI(cc)) {
+        if (tokenPunctIs(pname, TK_ELLIPSIS) && c_ellipsis) {
             /* C's `...`: the callee gets no argc/argv - <stdarg.h>
              * walks the arguments from __builtin_va_region() - and
              * callers pass them the platform C way */

@@ -220,7 +220,9 @@ static AoStr *bapParams(Bap *b, Vec *params, int has_var_args) {
             Ast *p = params->entries[i];
             if (n++) aoStrCatPrintf(out, ", ");
             if (p->kind == AST_VAR_ARGS) {
-                aoStrCatPrintf(out, "...");
+                /* Every `...` here is C's: say so, or HolyC reads it
+                 * as its own argc/argv one */
+                aoStrCatPrintf(out, "extern \"c\" ...");
                 has_var_args = 0;
                 continue;
             }
@@ -234,12 +236,14 @@ static AoStr *bapParams(Bap *b, Vec *params, int has_var_args) {
             } else if (p->kind == AST_LVAR) {
                 pname = p->lname ? p->lname->data : NULL;
             }
+            /* An unnamed C parameter gets a placeholder name */
+            if (pname && !strncmp(pname, "_unknow", 7)) pname = NULL;
             aoStrCatAoStr(out, bapDecl(b, pt, pname ? pname : ""));
         }
     }
     if (has_var_args) {
         if (n++) aoStrCatPrintf(out, ", ");
-        aoStrCatPrintf(out, "...");
+        aoStrCatPrintf(out, "extern \"c\" ...");
     }
     return out;
 }
