@@ -1150,8 +1150,20 @@ Ast *parseFunctionArguments(Cctrl *cc, char *fname, int len, s64 terminator) {
 
         case AST_EXTERN_FUNC:
         case AST_FUNC:
-        case AST_FUN_PROTO:
-            return astFunctionCall(rettype,fname,len,argv);
+        case AST_FUN_PROTO: {
+            Ast *call = astFunctionCall(rettype,fname,len,argv);
+            if (maybe_fn->flags & AST_FLAG_C_VARIADIC_PROTO) {
+                List *calls = mapGet(cc->c_vararg_calls,
+                                     maybe_fn->fname->data);
+                if (!calls) {
+                    calls = listNew();
+                    mapAdd(cc->c_vararg_calls,
+                           strdup(maybe_fn->fname->data), calls);
+                }
+                listAppend(calls, call);
+            }
+            return call;
+        }
         default: {
             cctrlRaiseException(cc,"Unknown function: %.*s", len, fname);
         }

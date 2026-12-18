@@ -334,6 +334,7 @@ Cctrl *cctrlNew(enum CliTarget target) {
     cc->initalisers = listNew();
     cc->initaliser_locals = listNew();
     cc->extern_globals = setNew(32, &set_cstring_type);
+    cc->c_vararg_calls = mapNew(32, &map_cstring_opaque_type);
     /* These are temoraries that the parser will allocate and 
      * NULL out between parses of classes and functions */
     cc->localenv = NULL;
@@ -455,6 +456,7 @@ void cctrlRelease(Cctrl *cc) {
     if (cc->x86_registers)  setRelease(cc->x86_registers);
     if (cc->libc_functions) setRelease(cc->libc_functions);
     if (cc->extern_globals) setRelease(cc->extern_globals);
+    if (cc->c_vararg_calls) mapRelease(cc->c_vararg_calls);
 
     if (cc->asm_blocks)        listRelease(cc->asm_blocks, NULL);
     if (cc->ast_list)          listRelease(cc->ast_list, NULL);

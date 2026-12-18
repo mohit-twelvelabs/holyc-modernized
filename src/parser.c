@@ -7,6 +7,8 @@
 
 #include "aostr.h"
 #include "asm.h"
+
+static void parseCVariadicCallsToHolyC(Cctrl *cc, Ast *proto, Vec *params);
 #include "ast.h"
 #include "cctrl.h"
 #include "lexer.h"
@@ -2635,11 +2637,14 @@ Ast *parseFunctionDef(Cctrl *cc, AstType *rettype,
                     cctrlRaiseException(cc,"Cannot redefine extern function: %.*s",len,fname);
                 }
                 if (has_var_args) {
+                    if (!(func->flags & AST_FLAG_C_VARIADIC_PROTO)) {
+                        cctrlRaiseException(cc,
+                                "Cannot redefine extern function: %.*s",
+                                len,fname);
+                    }
                     /* Calls parsed so far used the C variadic ABI; the
-                     * definition will use HolyC's argc/argv one */
-                    cctrlRaiseException(cc,
-                            "Variadic function %.*s() must be defined before "
-                            "its prototype is used",len,fname);
+                     * body uses HolyC's argc/argv one */
+                    parseCVariadicCallsToHolyC(cc, func, params);
                 }
                 /* C: `extern int f(void);` then `int f(void) {...}`.
                  * The extern node already sits in the top-level list,
@@ -2788,6 +2793,28 @@ Ast *parseExternFunctionProto(Cctrl *cc, AstType *rettype, char *fname, int len)
     return func;
 }
 
+/* `int f(int n, ...);` was taken for a libc function, so the calls made
+ * through it pass their arguments the C way: [fixed..., extra...]. Its
+ * body is here after all and reads HolyC's [fixed..., count, extra...],
+ * which is what parseArgv builds for a HolyC variadic function. */
+static void parseCVariadicCallsToHolyC(Cctrl *cc, Ast *proto, Vec *params) {
+    List *calls = mapGet(cc->c_vararg_calls, proto->fname->data);
+    if (!calls) return;
+    u64 fixed = 0;
+    while (fixed < params->size &&
+           ((Ast *)params->entries[fixed])->kind != AST_VAR_ARGS) {
+        fixed++;
+    }
+    listForEach(calls) {
+        Ast *call = (Ast *)it->value;
+        Vec *argv = call->args;
+        if (argv && argv->size > fixed) {
+            vecInsertAt(argv, astI64Type((s64)(argv->size - fixed)), fixed);
+        }
+    }
+    mapRemove(cc->c_vararg_calls, proto->fname->data);
+}
+
 Ast *parseFunctionOrDef(Cctrl *cc, AstType *rettype, char *fname, int len, int is_inline) {
     /* Anchor: the name token was just consumed, so the cursor still
      * sits on its line - stamp the function Ast with the NAME's
@@ -2832,6 +2859,7 @@ Ast *parseFunctionOrDef(Cctrl *cc, AstType *rettype, char *fname, int len, int i
              * and its calls need the C variadic ABI, not HolyC's */
             Ast *fn = astFunction(type,fname,len,params,NULL,NULL,0);
             fn->kind = AST_EXTERN_FUNC;
+            fn->flags |= AST_FLAG_C_VARIADIC_PROTO;
             mapAdd(cc->global_env,fn->fname->data,fn);
             return fn;
         }

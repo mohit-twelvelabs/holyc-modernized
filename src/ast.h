@@ -214,6 +214,9 @@ typedef struct AstType {
  * the storage is zero already, and at a shared offset (a union) it must
  * not overwrite the member that WAS named. */
 #define AST_FLAG_INIT_GAP (1<<4)
+/* C source: an AST_EXTERN_FUNC made from a variadic prototype with no
+ * body yet. Its calls use the C variadic ABI until a body turns up */
+#define AST_FLAG_C_VARIADIC_PROTO (1<<5)
 
 
 /* AST_LVAR.pinned_kind values. */

@@ -253,6 +253,10 @@ typedef struct Cctrl {
     Map *asm_spangled;
 
     Set *extern_globals;
+    /* C source: function name -> List of the calls made through its
+     * variadic prototype (AST_FLAG_C_VARIADIC_PROTO), rewritten to the
+     * HolyC argc/argv form if the body is in this file */
+    Map *c_vararg_calls;
 } Cctrl;
 
 /* Instantiate a new compiler control struct */
