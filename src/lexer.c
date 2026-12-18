@@ -2376,7 +2376,10 @@ Lexeme *lexDefine(Map *macro_defs, Lexer *l) {
         return NULL;
     }
 
-    if (!ppBodyIsConstant(macro_defs, tokens)) {
+    /* C: a body of several tokens is text, `#define X 1 + 2` gives
+     * `X * 3` == 7, so it is not folded to one value */
+    if (!ppBodyIsConstant(macro_defs, tokens) ||
+        ((l->flags & CCF_C_SOURCE) && tokens->size > 1)) {
         PPMacro *m = calloc(1, sizeof(PPMacro));
         m->name = ident->data;
         m->body = tokens;
@@ -2456,6 +2459,48 @@ Lexeme *lexDefine(Map *macro_defs, Lexer *l) {
     }
     vecRelease(tokens);
     return expanded;
+}
+
+/* `#pragma push_macro("X")` saves X's definition (or that it has none),
+ * `#pragma pop_macro("X")` puts the last one saved back. Every other
+ * pragma means nothing to hcc. */
+#define PP_MACRO_STACK_MAX 256
+static struct { char *name; void *value; } pp_macro_stack[PP_MACRO_STACK_MAX];
+static int pp_macro_stack_len = 0;
+
+static void ppPragma(Map *macro_defs, Vec *toks) {
+    if (toks->size < 4) return;
+    Lexeme *op = toks->entries[0];
+    Lexeme *open = toks->entries[1];
+    Lexeme *str = toks->entries[2];
+    if (op->tk_type != TK_IDENT || !tokenPunctIs(open, '(') ||
+        str->tk_type != TK_STR) {
+        return;
+    }
+    char *name = strndup(str->start, str->len);
+    if (op->len == 10 && !memcmp(op->start, "push_macro", 10)) {
+        if (pp_macro_stack_len < PP_MACRO_STACK_MAX) {
+            pp_macro_stack[pp_macro_stack_len].name = name;
+            pp_macro_stack[pp_macro_stack_len].value =
+                mapGet(macro_defs, name);
+            pp_macro_stack_len++;
+        }
+        return;
+    }
+    if (op->len == 9 && !memcmp(op->start, "pop_macro", 9)) {
+        for (int i = pp_macro_stack_len - 1; i >= 0; --i) {
+            if (strcmp(pp_macro_stack[i].name, name)) continue;
+            void *value = pp_macro_stack[i].value;
+            for (int j = i; j + 1 < pp_macro_stack_len; ++j) {
+                pp_macro_stack[j] = pp_macro_stack[j + 1];
+            }
+            pp_macro_stack_len--;
+            mapRemove(macro_defs, name);
+            if (value) mapAdd(macro_defs, name, value);
+            return;
+        }
+    }
+    free(name);
 }
 
 void lexUndef(Map *macro_defs, Lexer *l) {
@@ -2755,9 +2800,12 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                     lexUndef(macro_defs, l);
                     continue;
 
-                case KW_PP_PRAGMA:
-                    vecRelease(ppReadLine(l));
+                case KW_PP_PRAGMA: {
+                    Vec *toks = ppReadLine(l);
+                    ppPragma(macro_defs, toks);
+                    vecRelease(toks);
                     continue;
+                }
 
                 case KW_PP_LINE: {
                     /* `#line N ["file"]`: the next line is line N. N may

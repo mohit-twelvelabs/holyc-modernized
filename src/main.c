@@ -440,6 +440,23 @@ int main(int argc, char **argv) {
             cctrlAddIntDefine(cc, "__STDC__", 1);
             cctrlAddIntDefine(cc, "__STDC_VERSION__", 201112L);
             cctrlAddIntDefine(cc, "__STDC_HOSTED__", 1);
+            /* The data model every target hcc has is LP64 */
+            cctrlAddIntDefine(cc, "__LP64__", 1);
+            cctrlAddIntDefine(cc, "_LP64", 1);
+            cctrlAddIntDefine(cc, "__CHAR_BIT__", 8);
+            cctrlAddIntDefine(cc, "__SIZEOF_SHORT__", 2);
+            cctrlAddIntDefine(cc, "__SIZEOF_INT__", 4);
+            cctrlAddIntDefine(cc, "__SIZEOF_LONG__", 8);
+            cctrlAddIntDefine(cc, "__SIZEOF_LONG_LONG__", 8);
+            cctrlAddIntDefine(cc, "__SIZEOF_POINTER__", 8);
+            cctrlAddIntDefine(cc, "__SIZEOF_FLOAT__", 4);
+            cctrlAddIntDefine(cc, "__SIZEOF_DOUBLE__", 8);
+            cctrlAddIntDefine(cc, "__ORDER_LITTLE_ENDIAN__", 1234);
+            cctrlAddIntDefine(cc, "__ORDER_BIG_ENDIAN__", 4321);
+            cctrlAddIntDefine(cc, "__BYTE_ORDER__", 1234);
+            if (cc->target == TARGET_AARCH64_APPLE_DARWIN) {
+                cctrlAddIntDefine(cc, "__arm64__", 1);
+            }
             if (cctrlCVariadicABI(cc)) {
                 /* <stdarg.h>: `...` is C's, walked from va_region */
                 cctrlAddIntDefine(cc, "__HCC_C_VARARGS__", 1);

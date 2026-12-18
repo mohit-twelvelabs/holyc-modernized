@@ -565,11 +565,29 @@ static AstType *parseTagType(Cctrl *cc, Lexeme *kw) {
 
 /* `enum [Tag] [{ A, B = 5, C }]`. The enumerators become integer
  * constants, the type is a 32 bit int as in C. */
+/* C: an enum none of whose values is negative is an `unsigned int`, as
+ * clang and gcc make it (a bit-field of it zero-extends). Tags kept
+ * here so a later `enum Tag` gets the same type. */
+static Set *parse_unsigned_enums = NULL;
+
 static AstType *parseEnum(Cctrl *cc) {
     Lexeme *peek = cctrlTokenPeek(cc);
+    char *tag = NULL;
+    int any_negative = 0;
     if (peek && peek->tk_type == TK_IDENT) {
+        tag = strndup(peek->start, peek->len);
         cctrlTokenGet(cc);
         peek = cctrlTokenPeek(cc);
+    }
+    if (!(peek && tokenPunctIs(peek, '{'))) {
+        /* `enum Tag` used, not defined */
+        if ((cc->flags & CCTRL_C_SOURCE) && tag && parse_unsigned_enums &&
+            setHas(parse_unsigned_enums, tag)) {
+            free(tag);
+            return cctrlGetKeyWord(cc, "U32", 3);
+        }
+        free(tag);
+        return cctrlGetKeyWord(cc, "I32", 3);
     }
     if (peek && tokenPunctIs(peek, '{')) {
         s64 value = 0;
@@ -603,6 +621,7 @@ static AstType *parseEnum(Cctrl *cc) {
                 }
                 next = cctrlTokenGet(cc);
             }
+            if (value < 0) any_negative = 1;
             Lexeme *le = lexemeNew(ident, ident_len);
             le->tk_type = TK_I64;
             le->i64 = value;
@@ -618,6 +637,16 @@ static AstType *parseEnum(Cctrl *cc) {
             }
         }
     }
+    if ((cc->flags & CCTRL_C_SOURCE) && !any_negative) {
+        if (tag) {
+            if (!parse_unsigned_enums) {
+                parse_unsigned_enums = setNew(32, &set_cstring_type);
+            }
+            setAdd(parse_unsigned_enums, tag);
+        }
+        return cctrlGetKeyWord(cc, "U32", 3);
+    }
+    free(tag);
     return cctrlGetKeyWord(cc, "I32", 3);
 }
 
@@ -2066,6 +2095,14 @@ Ast *parseCreateBinaryOp(Cctrl *cc, AstBinOp operation, Ast *left, Ast *right) {
         /* Integer promotion: narrower operands make an int */
         binop->type = astTypeCopy(ast_i32_type);
     }
+    if (c_source && !is_err &&
+        (parseIsRelational(operation) || operation == AST_BIN_OP_EQ ||
+         operation == AST_BIN_OP_NE || operation == AST_BIN_OP_LOG_AND ||
+         operation == AST_BIN_OP_LOG_OR))
+    {
+        /* C: a comparison or && / || is an int, 0 or 1 */
+        binop->type = astTypeCopy(ast_i32_type);
+    }
     if (!is_err) {
         return binop;
     } else if (is_err && !(cc->flags & CCTRL_TRANSPILING)) {
@@ -2754,7 +2791,10 @@ Ast *parseUnaryExpr(Cctrl *cc) {
             case AST_UN_OP_BIT_NOT:
                 type = astIsU64(operand->type) ? ast_uint_type : ast_int_type;
                 break;
-            case AST_UN_OP_LOG_NOT: type = ast_int_type; break;
+            case AST_UN_OP_LOG_NOT:
+                type = (cc->flags & CCTRL_C_SOURCE) ? ast_i32_type
+                                                    : ast_int_type;
+                break;
             default:                type = operand->type; break;
         }
 

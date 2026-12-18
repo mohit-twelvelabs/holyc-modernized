@@ -237,7 +237,16 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
     Lexeme *tok = cctrlTokenGet(cc);
 
     if (type->ptr && type->ptr->kind == AST_TYPE_CHAR && tok->tk_type == TK_STR) {
-        return cctrlGetOrSetString(cc,tok->start,tok->len,tok->i64);
+        /* `char s[] = "a" B "c";` - adjacent literals are one */
+        AoStr *str = aoStrNew();
+        s64 real_len = 0;
+        cctrlTokenRewind(cc);
+        while ((tok = cctrlTokenGet(cc)) != NULL && tok->tk_type == TK_STR) {
+            aoStrCatFmt(str, "%.*s", tok->len, tok->start);
+            real_len += tok->i64 - 1;
+        }
+        cctrlTokenRewind(cc);
+        return cctrlGetOrSetString(cc, str->data, str->len, real_len + 1);
     }
 
     if (!tokenPunctIs(tok, '{')) {
@@ -643,6 +652,19 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
                 if (tokenPunctIs(tok, ';')) break;
                 cctrlRaiseException(cc, "Expected `;` after a bitfield");
             }
+            if (cc->flags & CCTRL_C_SOURCE) {
+                /* `int (*rows)[3];`, `int (*tbl[2])(int);` */
+                next_type = parseCDeclarator(cc, next_type, &tok_name, NULL);
+                if (!tok_name) {
+                    cctrlRaiseException(cc, "A field needs a name in %s",
+                            name ? name->data : "an anonymous class");
+                }
+                if (next_type->kind == AST_TYPE_FUNC && next_type->c_fn_object) {
+                    next_type = parseMakePointerType(next_type);
+                }
+                field_name = aoStrDupRaw(tok_name->start, tok_name->len);
+                goto have_field;
+            }
             tok_name = cctrlTokenGet(cc);
             if (!tok_name) {
                 cctrlRaiseException(cc, "<type> <variable_name | (> expected got NULL while parsing class %s",
@@ -662,6 +684,7 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
                 field_name = aoStrDupRaw(tok_name->start,tok_name->len);
             }
 
+have_field:
             field_type = astMakeClassField(next_type, 0);
             /* Field provenance for jump-to-definition: the name token
              * is in hand ('(' for fn-pointer fields - same line). */
@@ -1606,7 +1629,17 @@ Ast *parseForLoopInitialiser(Cctrl *cc) {
 
     if (parseIsTypeStart(cc,tok)) {
         AstType *type = parseDeclSpec(cc);
-        tok = cctrlTokenGet(cc);
+        if (cc->flags & CCTRL_C_SOURCE) {
+            /* `for (int (*r)[3] = grid; ...)` */
+            Lexeme *dname;
+            type = parseCDeclarator(cc, type, &dname, NULL);
+            tok = dname;
+            if (!tok) {
+                cctrlRaiseException(cc,"expected a name in the for initialiser");
+            }
+        } else {
+            tok = cctrlTokenGet(cc);
+        }
         if (tok->tk_type != TK_IDENT) {
             cctrlRaiseException(cc,"expected Identifier got: %s",
                     lexemeToString(tok)); 
@@ -2106,10 +2139,22 @@ Ast *parseStatement(Cctrl *cc) {
                 env = cc->localenv;
                 cc->localenv = NULL;
 
-                AstType *type = parseFullType(cc);
+                AstType *type;
+                static Lexeme static_fnptr_name;
+                if (cc->flags & CCTRL_C_SOURCE) {
+                    Lexeme *dname;
+                    type = parseCDeclarator(cc, parseBaseDeclSpec(cc), &dname,
+                                            NULL);
+                    if (!dname) {
+                        cctrlRaiseException(cc,"Expected a name after `static`");
+                    }
+                    static_fnptr_name = *dname;
+                    tok = &static_fnptr_name;
+                    goto static_named;
+                }
+                type = parseFullType(cc);
                 tok = cctrlTokenGet(cc);
 
-                static Lexeme static_fnptr_name;
                 if (tokenPunctIs(tok,'(') &&
                     tokenPunctIs(cctrlTokenPeek(cc),'*') &&
                     cctrlTokenPeekBy(cc,1) &&
@@ -2129,7 +2174,7 @@ Ast *parseStatement(Cctrl *cc) {
                             astTypeToString(type), astTypeToString(type));
                 }
                 type = parseArrayDimensions(cc,type);
-
+static_named:;
                 Ast *gvar_ast = astGVar(type,tok->start,tok->len,1);
 
 
@@ -3212,6 +3257,57 @@ Ast *parseGlobalConstInit(Ast *init, AstType *dst) {
     return folded->kind == AST_LITERAL ? folded : NULL;
 }
 
+/* A file-scope C declarator that declared a function (`type` is its
+ * function type, `params` the parameters written after the name, if
+ * any): its parameters go in scope, then a body or `;` follows */
+static Ast *parseCFunctionDeclarator(Cctrl *cc, AstType *type,
+                                     Lexeme *dname, Vec *fn_params,
+                                     AstType *base)
+{
+    if (!fn_params) {
+        /* `fn_t z;` - the parameters came with the typedef */
+        Lexeme *peek = cctrlTokenPeek(cc);
+        if (!tokenPunctIs(peek, ';') && !tokenPunctIs(peek, ',')) {
+            cctrlRaiseException(cc,"A function declared through a typedef "
+                    "cannot have a body here");
+        }
+        AstType *fty = parseMakePointerType(type);
+        Ast *known = mapGetLen(cc->global_env, dname->start, dname->len);
+        Ast *proto = astFunction(fty, dname->start, dname->len,
+                fty->params ? fty->params : astVecNew(), NULL, NULL,
+                fty->has_var_args);
+        proto->kind = AST_FUN_PROTO;
+        if (!known) mapAdd(cc->global_env, proto->fname->data, proto);
+        parseToplevelDeclEnd(cc, base);
+        return proto;
+    }
+    cc->localenv = cctrlCreateAstMap(cc);
+    cc->tmp_locals = astListNew();
+    for (u64 i = 0; i < fn_params->size; ++i) {
+        Ast *param = vecGet(Ast *, fn_params, i);
+        if (param->kind == AST_DEFAULT_PARAM) param = param->declvar;
+        if (param->kind == AST_LVAR) {
+            mapAdd(cc->localenv, param->lname->data, param);
+            listAppend(cc->tmp_locals, param);
+        } else if (param->kind == AST_FUNPTR) {
+            mapAdd(cc->localenv, param->fname->data, param);
+            listAppend(cc->tmp_locals, param);
+        } else if (param->kind == AST_VAR_ARGS && param->argc) {
+            mapAdd(cc->localenv, param->argc->lname->data, param->argc);
+            mapAdd(cc->localenv, param->argv->lname->data, param->argv);
+            listAppend(cc->tmp_locals, param->argc);
+            listAppend(cc->tmp_locals, param->argv);
+        }
+    }
+    Ast *fn = parseFunctionOrDefTail(cc, type->rettype, dname->start,
+            dname->len, 0, fn_params, type->has_var_args, dname->line,
+            dname->col, ast_file_hint);
+    if (fn && tokenPunctIs(cctrlTokenPeek(cc), ',')) {
+        parseToplevelDeclEnd(cc, base);
+    }
+    return fn;
+}
+
 Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
     Ast *variable, *asm_block, *asm_func, *extern_func, *ast;
     AstType *type = NULL;
@@ -3272,6 +3368,30 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                      * declaration. The next token was the start of the
                      * type; put it back so parseFullType sees it. */
                     cctrlTokenRewind(cc);
+                    if (cc->flags & CCTRL_C_SOURCE) {
+                        /* `extern int (*hook)(int);`,
+                         * `extern void (*sig(int, void (*)(int)))(int);` */
+                        static Lexeme extern_name;
+                        Lexeme *dname;
+                        Vec *fn_params;
+                        AstType *ebase = parseBaseDeclSpec(cc);
+                        astResetLVarId();
+                        type = parseCDeclarator(cc, ebase, &dname, &fn_params);
+                        if (!dname) {
+                            cctrlRaiseException(cc,"`extern` needs a name");
+                        }
+                        if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
+                            if (fn_params) {
+                                return parseCFunctionDeclarator(cc, type,
+                                        dname, fn_params, ebase);
+                            }
+                            return parseCFunctionDeclarator(cc, type, dname,
+                                    NULL, ebase);
+                        }
+                        extern_name = *dname;
+                        name = &extern_name;
+                        goto extern_data;
+                    }
                     type = parseFullType(cc);
                     name = cctrlTokenGet(cc);
                     /* C: `extern int puts(char *);` - a function
@@ -3312,6 +3432,7 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                             name->len, name->start);
                     }
                     type = parseArrayDimensions(cc, type);
+extern_data:
                     cctrlTokenExpect(cc,';');
                     Ast *gvar = astGVar(type, name->start, name->len, 0);
                     Ast *decl = astDecl(gvar, NULL);
@@ -3555,33 +3676,8 @@ declarator:
                 cctrlRaiseException(cc,"Identifier expected in declarator");
             }
             if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
-                /* A function: put its parameters in scope and go on as
-                 * for `T name(params)` */
-                cc->localenv = cctrlCreateAstMap(cc);
-                cc->tmp_locals = astListNew();
-                for (u64 i = 0; fn_params && i < fn_params->size; ++i) {
-                    Ast *param = vecGet(Ast *, fn_params, i);
-                    if (param->kind == AST_LVAR) {
-                        mapAdd(cc->localenv, param->lname->data, param);
-                        listAppend(cc->tmp_locals, param);
-                    } else if (param->kind == AST_FUNPTR) {
-                        mapAdd(cc->localenv, param->fname->data, param);
-                        listAppend(cc->tmp_locals, param);
-                    } else if (param->kind == AST_VAR_ARGS && param->argc) {
-                        mapAdd(cc->localenv, param->argc->lname->data, param->argc);
-                        mapAdd(cc->localenv, param->argv->lname->data, param->argv);
-                        listAppend(cc->tmp_locals, param->argc);
-                        listAppend(cc->tmp_locals, param->argv);
-                    }
-                }
-                Ast *fn = parseFunctionOrDefTail(cc, type->rettype,
-                        dname->start, dname->len, 0, fn_params ? fn_params
-                        : astVecNew(), type->has_var_args, dname->line,
-                        dname->col, ast_file_hint);
-                if (fn && tokenPunctIs(cctrlTokenPeek(cc), ',')) {
-                    parseToplevelDeclEnd(cc, base);
-                }
-                return fn;
+                return parseCFunctionDeclarator(cc, type, dname, fn_params,
+                                                base);
             }
             fnptr_name = *dname;
             name = &fnptr_name;
@@ -3614,6 +3710,13 @@ declarator:
 
         type = parseArrayDimensions(cc,type);
         tok = cctrlTokenPeek(cc);
+
+        if ((cc->flags & CCTRL_C_SOURCE) && type->kind == AST_TYPE_FUNC &&
+            type->c_fn_object && !tokenPunctIs(tok, '('))
+        {
+            /* `typedef int fn_t(int); fn_t z;` declares a function */
+            return parseCFunctionDeclarator(cc, type, name, NULL, base);
+        }
 
         /* Global class/struct/union with an aggregate initialiser:
          *   Color Black = {0,0,0};
