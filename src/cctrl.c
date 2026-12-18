@@ -185,11 +185,21 @@ static void cctrlAddLinuxDefines(Cctrl *cc, Lexeme *le) {
 
 static void cctrlAddMacOsDefines(Cctrl *cc, Lexeme *le) {
     mapAdd(cc->macro_defs,"__macos__",le);
+    mapAdd(cc->macro_defs,"__APPLE__",le);
     mapAdd(cc->macro_defs,"IS_MACOS",le);
 }
 
 void cctrlAddDefine(Cctrl *cc, char *name) {
     Lexeme *le = lexemeSentinal();
+    mapAdd(cc->macro_defs,name,le);
+}
+
+/* `#define name value` for an integer value */
+void cctrlAddIntDefine(Cctrl *cc, char *name, s64 value) {
+    char *text = mprintf("%lld", (long long)value);
+    Lexeme *le = lexemeNew(text, (int)strlen(text));
+    le->tk_type = TK_I64;
+    le->i64 = value;
     mapAdd(cc->macro_defs,name,le);
 }
 
@@ -200,6 +210,10 @@ static void cctrlAddBuiltinMacros(Cctrl *cc) {
     /* This is so we can also cross compile, often the library uses ifdefs but
      * using what the host platform is would mean for `#ifdefs` on assembly we
      * can assemble the wrong code for the wrong platform. */
+    /* Who is compiling: code can tell hcc apart from a C compiler */
+    mapAdd(cc->macro_defs,"__HCC__",le);
+    mapAdd(cc->macro_defs,"__HOLYC__",le);
+
     switch (cc->target) {
         case TARGET_AARCH64_APPLE_DARWIN:
             cctrlAddMacOsDefines(cc, le);

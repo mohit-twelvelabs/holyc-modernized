@@ -47,6 +47,8 @@ fi
 
 mkdir -p "$PREFIX/include" "$PREFIX/lib" "$BUILD/test-lib"
 cp "$ROOT/src/holyc-lib/tos.HH" "$PREFIX/include/tos.HH"
+mkdir -p "$PREFIX/include/hcc-c"
+cp "$ROOT"/src/holyc-lib/c/*.h "$PREFIX/include/hcc-c/"
 (cd "$BUILD/test-lib" &&
     "$HCC" -fPIC -lib tos --install-dir="$PREFIX" \
            "$ROOT/src/holyc-lib/all.HC") > "$BUILD/test-lib/build.log" 2>&1

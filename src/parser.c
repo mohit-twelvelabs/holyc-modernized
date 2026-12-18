@@ -2010,6 +2010,11 @@ Ast *parseStatement(Cctrl *cc) {
         cctrlRaiseException(cc, "Unexpected end of input, expected a "
                 "statement");
     }
+    if (tokenPunctIs(tok, ';')) {
+        /* The empty statement: `while (*p++);`, or a macro that
+         * expanded to nothing */
+        return astCompountStatement(listNew());
+    }
     if (tok->tk_type == TK_KEYWORD) {
         switch (tok->i64) {
             case KW_IF:       return parseIfStatement(cc);
@@ -2626,7 +2631,27 @@ Ast *parseFunctionDef(Cctrl *cc, AstType *rettype,
     } else {
         switch (func->kind) {
             case AST_EXTERN_FUNC:
-                cctrlRaiseException(cc,"Cannot redefine extern function: %.*s",len,fname);
+                if (!(cc->flags & CCTRL_C_SOURCE)) {
+                    cctrlRaiseException(cc,"Cannot redefine extern function: %.*s",len,fname);
+                }
+                if (has_var_args) {
+                    /* Calls parsed so far used the C variadic ABI; the
+                     * definition will use HolyC's argc/argv one */
+                    cctrlRaiseException(cc,
+                            "Variadic function %.*s() must be defined before "
+                            "its prototype is used",len,fname);
+                }
+                /* C: `extern int f(void);` then `int f(void) {...}`.
+                 * The extern node already sits in the top-level list,
+                 * so the definition is a fresh node that replaces it
+                 * by name; calls bind by name and need no update */
+                cc->tmp_params = params;
+                cc->tmp_rettype = rettype;
+                fn_type = astMakeFunctionType(cc->tmp_rettype, params);
+                func = astFunction(fn_type,fname,len,params,NULL,locals,
+                        has_var_args);
+                mapAdd(cc->global_env, func->fname->data, func);
+                break;
 
             case AST_FUNC:
                 if (cc->flags & CCTRL_REPL) {
@@ -2796,6 +2821,20 @@ Ast *parseFunctionOrDef(Cctrl *cc, AstType *rettype, char *fname, int len, int i
                     len,fname);
         }
         AstType *type = astMakeFunctionType(rettype, params);
+        Ast *known = (cc->flags & CCTRL_C_SOURCE)
+                   ? mapGetLen(cc->global_env, fname, len) : NULL;
+        if (known && known->kind == AST_EXTERN_FUNC) {
+            /* Already bound to libc, e.g. by tos.HH: keep that binding */
+            return known;
+        }
+        if ((cc->flags & CCTRL_C_SOURCE) && has_var_args && !known) {
+            /* C: `int printf(const char *, ...);` names a libc function
+             * and its calls need the C variadic ABI, not HolyC's */
+            Ast *fn = astFunction(type,fname,len,params,NULL,NULL,0);
+            fn->kind = AST_EXTERN_FUNC;
+            mapAdd(cc->global_env,fn->fname->data,fn);
+            return fn;
+        }
         Ast *fn = astFunction(type,fname,len,params,NULL,NULL,has_var_args);
         fn->kind = AST_FUN_PROTO;
         mapAdd(cc->global_env,fn->fname->data,fn);
@@ -3102,6 +3141,12 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                     Ast *decl = astDecl(gvar, NULL);
                     decl->flags |= AST_FLAG_EXTERN;
                     gvar->flags |= AST_FLAG_EXTERN;
+                    if (cc->extern_globals) {
+                        /* Defined in another image (`stderr` in libc):
+                         * reach it through the GOT, as a C compiler does */
+                        AoStr *label = asmNormaliseGlobalLabel(cc, gvar->gname);
+                        setAdd(cc->extern_globals, strdup(label->data));
+                    }
                     mapAdd(cc->global_env, gvar->gname->data, gvar);
                     return decl;
                 }

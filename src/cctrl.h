@@ -363,5 +363,6 @@ int cctrlUnitHasEntryPoint(Cctrl *cc);
 void cctrlReleaseScopeMaps(Cctrl *cc);
 Map *cctrlCreateLexemeMap(void);
 void cctrlAddDefine(Cctrl *cc, char *name);
+void cctrlAddIntDefine(Cctrl *cc, char *name, s64 value);
 
 #endif // !CCTRL_H

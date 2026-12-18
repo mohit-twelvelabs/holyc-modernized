@@ -1177,8 +1177,9 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
 
     if (!is_lparen) {
         cctrlTokenRewind(cc);
-        if (can_call_function) {
-            /* Function calls with no arguments are 'Function;' */
+        if (can_call_function && !(cc->flags & CCTRL_C_SOURCE)) {
+            /* Function calls with no arguments are 'Function;'. C has no
+             * such call: there a bare function name is its address */
             if ((tokenPunctIs(tok,';') || tokenPunctIs(tok,',') ||
                 tokenPunctIs(tok,')'))
                     && parseIsFunction(ast)) {
@@ -1193,6 +1194,10 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
                             ast->fname->data,ast->fname->len,argv);
                 }
             }
+        }
+        if ((cc->flags & CCTRL_C_SOURCE) && parseIsFunction(ast)) {
+            /* C: a function designator decays to its address, as `&fn` */
+            return astUnaryOperator(ast->type, AST_UN_OP_ADDR_OF, ast);
         }
         return ast;
     }
@@ -2288,6 +2293,12 @@ Ast *parseUnaryExpr(Cctrl *cc) {
 
         switch (unary_op) {
             case AST_UN_OP_ADDR_OF: {
+                if (operand->kind == AST_UNOP &&
+                    operand->unop == AST_UN_OP_ADDR_OF &&
+                    parseIsFunction(operand->operand)) {
+                    /* `&fn` in C mode: fn already decayed to its address */
+                    return operand;
+                }
                 if (parseIsFunction(operand)) {
                     /* TODO;
                      * Making this a pointer type effects the return type of 

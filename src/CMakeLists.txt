@@ -152,6 +152,17 @@ install(TARGETS hcc DESTINATION ${CMAKE_INSTALL_PREFIX}/bin)
 # Install the header file
 install(FILES ${CMAKE_SOURCE_DIR}/holyc-lib/tos.HH DESTINATION ${CMAKE_INSTALL_PREFIX}/include)
 
+# hcc's C standard headers, for `#include <stdio.h>` in C sources. In a
+# directory of their own: nothing else searches it, so they cannot
+# shadow the system headers another compiler uses.
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/holyc-lib/c/
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/include/hcc-c
+        FILES_MATCHING PATTERN "*.h")
+
+# libtos is written into <prefix>/lib by the step below, which does not
+# create it: on a fresh prefix the install failed there.
+install(CODE "file(MAKE_DIRECTORY \"${CMAKE_INSTALL_PREFIX}/lib\")")
+
 # Custom installation step to run `hcc` during install.
 #
 # The working directory is a scratch dir inside the build tree, NOT

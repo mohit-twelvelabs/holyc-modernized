@@ -1649,6 +1649,18 @@ void lexInclude(Lexer *l) {
         include_path = aoStrNew();
         aoStrCatPrintf(include_path, "%s/%s",
                 l->builtin_root, ident->data);
+        if (access(include_path->data, R_OK) != 0) {
+            /* C's standard headers are hcc's own, kept apart from
+             * tos.HH so no other compiler can pick them up */
+            AoStr *c_path = aoStrPrintf("%s/hcc-c/%s",
+                    l->builtin_root, ident->data);
+            if (access(c_path->data, R_OK) == 0) {
+                aoStrRelease(include_path);
+                include_path = c_path;
+            } else {
+                aoStrRelease(c_path);
+            }
+        }
         aoStrRelease(ident);
     } else if (next.tk_type == TK_STR) {
         include_path = aoStrDupRaw(next.start, next.len);

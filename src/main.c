@@ -436,6 +436,9 @@ int main(int argc, char **argv) {
             (args.infile[n-1] == 'c' || args.infile[n-1] == 'h'))
         {
             cc->flags |= CCTRL_C_SOURCE;
+            cctrlAddIntDefine(cc, "__STDC__", 1);
+            cctrlAddIntDefine(cc, "__STDC_VERSION__", 201112L);
+            cctrlAddIntDefine(cc, "__STDC_HOSTED__", 1);
         }
     }
     irInlineSetEnabled(!args.no_inline && (cc->flags & CCTRL_OPTIMISE));
