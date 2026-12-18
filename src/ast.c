@@ -423,6 +423,59 @@ Ast *astGVar(AstType *type, char *name, int len, int is_static) {
     return ast;
 }
 
+/* The lexer keeps a string's escapes as text (`\n` is the two bytes
+ * `\\` `n`) for the assembler to decode. Decode them the same way into
+ * `out` (at least `len` bytes) for anything that needs the real bytes;
+ * returns how many it wrote, not counting a NUL (none is added). */
+int astStringDecode(const char *s, int len, char *out) {
+    int o = 0;
+    for (int i = 0; i < len; ++i) {
+        char c = s[i];
+        if (c != '\\' || i + 1 >= len) {
+            out[o++] = c;
+            continue;
+        }
+        char n = s[++i];
+        if (n >= '0' && n <= '7') {
+            int v = n - '0';
+            int d = 1;
+            while (d < 3 && i + 1 < len && s[i+1] >= '0' && s[i+1] <= '7') {
+                v = v * 8 + (s[++i] - '0');
+                d++;
+            }
+            out[o++] = (char)v;
+            continue;
+        }
+        switch (n) {
+            case 'n': out[o++] = '\n'; break;
+            case 't': out[o++] = '\t'; break;
+            case 'r': out[o++] = '\r'; break;
+            case 'b': out[o++] = '\b'; break;
+            case 'f': out[o++] = '\f'; break;
+            case 'v': out[o++] = '\v'; break;
+            case 'a': out[o++] = '\a'; break;
+            case 'e': out[o++] = 0x1B; break;
+            case 'x': case 'X': {
+                int v = 0, d = 0;
+                while (d < 2 && i + 1 < len) {
+                    char h = s[i+1];
+                    int hv;
+                    if (h >= '0' && h <= '9') hv = h - '0';
+                    else if ((h | 32) >= 'a' && (h | 32) <= 'f') hv = (h | 32) - 'a' + 10;
+                    else break;
+                    i++;
+                    v = v * 16 + hv;
+                    d++;
+                }
+                out[o++] = (char)v;
+                break;
+            }
+            default: out[o++] = n; break;
+        }
+    }
+    return o;
+}
+
 Ast *astString(char *str, int len, s64 real_len) {
     Ast *ast = astNew();
     ast->kind = AST_STRING;
@@ -433,7 +486,9 @@ Ast *astString(char *str, int len, s64 real_len) {
         ast->sval = aoStrDupRaw(str,len);
         ast->real_len = real_len;
     }
-    ast->type = astMakeArrayType(ast_u8_type, ast->sval->len + 1);
+    /* Sized by the bytes it decodes to, not the escaped text */
+    ast->type = astMakeArrayType(ast_u8_type,
+            ast->real_len > 0 ? ast->real_len : ast->sval->len + 1);
     ast->slabel = astMakeLabel();
     return ast;
 }

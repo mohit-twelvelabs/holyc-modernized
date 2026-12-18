@@ -1683,8 +1683,14 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
             astTypeIsArray(elem_ty))
         {
             int slot_size = elem_ty->size;
-            int str_len = item->sval ? (int)item->sval->len : 0;
-            const char *str_data = item->sval ? item->sval->data : NULL;
+            /* The escapes are still text in sval: pack the real bytes */
+            char *str_data = NULL;
+            int str_len = 0;
+            if (item->sval) {
+                str_data = malloc(item->sval->len + 1);
+                str_len = astStringDecode(item->sval->data,
+                                          (int)item->sval->len, str_data);
+            }
             int pos = 0;
             while (pos < slot_size) {
                 int remaining = slot_size - pos;
@@ -1707,6 +1713,7 @@ static int irLowerArrayInitWalk(IrCtx *ctx,
                 irBlockAddInstr(ctx, irInstrNew(IR_STORE, field, val, NULL));
                 pos += chunk;
             }
+            free(str_data);
             offset_bytes += slot_size;
             continue;
         }

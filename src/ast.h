@@ -489,6 +489,7 @@ AstType *astTypeCopy(AstType *type);
 Ast *astI64Type(s64 val);
 Ast *astF64Type(double val);
 Ast *astCharType(s64 ch);
+int astStringDecode(const char *s, int len, char *out);
 Ast *astString(char *str, int len, s64 real_len);
 
 /* Declarations */

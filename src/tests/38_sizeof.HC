@@ -32,7 +32,9 @@ Bool SizeofEscapedChars()
 
 Bool SizeofBytes()
 {
-  if (sizeof("\xa3\xFF") != 2) return FALSE;
+  /* Like C: two bytes plus the NUL (hcc used to drop the NUL
+   * from any string with a `\x` in it) */
+  if (sizeof("\xa3\xFF") != 3) return FALSE;
   return TRUE;
 }
 

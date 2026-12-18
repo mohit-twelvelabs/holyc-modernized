@@ -493,56 +493,8 @@ static int jitAllocateGlobals(HccJit *jit, List *from) {
              * (`\n` is two bytes `\\` `n`). The asm path lets the
              * assembler decode them; we have to do it ourselves here
              * so JIT-emitted code sees the same byte image. */
-            const char *s = ast->sval->data;
-            int len = ast->sval->len;
-            int o = 0;
-            for (int i = 0; i < len; ++i) {
-                char c = s[i];
-                if (c != '\\' || i + 1 >= len) {
-                    addr[o++] = c;
-                    continue;
-                }
-                char n = s[++i];
-                if (n >= '0' && n <= '7') {
-                    int v = n - '0';
-                    int d = 1;
-                    while (d < 3 && i + 1 < len &&
-                           s[i+1] >= '0' && s[i+1] <= '7') {
-                        v = v * 8 + (s[++i] - '0');
-                        d++;
-                    }
-                    addr[o++] = (char)v;
-                    continue;
-                }
-                switch (n) {
-                    case 'n': addr[o++] = '\n'; break;
-                    case 't': addr[o++] = '\t'; break;
-                    case 'r': addr[o++] = '\r'; break;
-                    case 'b': addr[o++] = '\b'; break;
-                    case 'f': addr[o++] = '\f'; break;
-                    case 'v': addr[o++] = '\v'; break;
-                    case 'a': addr[o++] = '\a'; break;
-                    case 'e': addr[o++] = 0x1B; break;
-                    case '\\': addr[o++] = '\\'; break;
-                    case '"':  addr[o++] = '"';  break;
-                    case '\'': addr[o++] = '\''; break;
-                    case '?': addr[o++] = '?'; break;
-                    case 'x': case 'X': {
-                        int v = 0, d = 0;
-                        while (d < 2 && i + 1 < len &&
-                               isxdigit((unsigned char)s[i+1])) {
-                            char h = s[++i];
-                            int hv = (h >= '0' && h <= '9') ? h - '0' :
-                                     (h | 32) - 'a' + 10;
-                            v = v * 16 + hv;
-                            d++;
-                        }
-                        addr[o++] = (char)v;
-                        break;
-                    }
-                    default: addr[o++] = n; break;
-                }
-            }
+            int o = astStringDecode(ast->sval->data,
+                                    (int)ast->sval->len, addr);
             addr[o] = '\0';
             if (jit->addr_mode == HCC_ADDR_RELOCATED) {
                 /* A string literal's `.L<n>` label is this unit's own

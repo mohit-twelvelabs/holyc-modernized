@@ -400,7 +400,7 @@ Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
     if (is_aggregate) {
         init = parseDeclArrayInitInt(cc, type);
         if (type->kind == AST_TYPE_ARRAY && type->len == -1) {
-            int n = init->kind == AST_STRING ? (int)init->sval->len + 1
+            int n = init->kind == AST_STRING ? (int)init->real_len
                                              : (int)listCount(init->arrayinit);
             type->len = n;
             type->size = n * type->ptr->size;

@@ -789,7 +789,7 @@ Ast *parseVariableAssignment(Cctrl *cc, Ast *var, s64 terminator_flags) {
     if (var->type->kind == AST_TYPE_ARRAY) {
         init = parseDeclArrayInitInt(cc,var->type);
         if (init->kind == AST_STRING) {
-            len = init->sval->len+1;
+            len = (int)init->real_len;
         } else {
             len = listCount(init->arrayinit);
         }

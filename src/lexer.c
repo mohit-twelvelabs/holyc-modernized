@@ -940,7 +940,6 @@ char *lexString(Lexer *l, char terminator, s64 *_real_len, int *_buffer_len) {
 
     char *buffer = lexerAllocateBuffer(64);
     char ch = '\0';
-    int is_bytes = 0;
 
     while ((ch = lexNextChar(l)) != terminator) {
         real_len++;
@@ -960,10 +959,14 @@ char *lexString(Lexer *l, char terminator, s64 *_real_len, int *_buffer_len) {
             ch = lexNextChar(l);
 
             buffer[len++] = '\\';
+            /* Anything that is not a plain letter escape is written as
+             * exactly three octal digits: the assembler and the JIT both
+             * read `\ooo` the same way, where `\x` in an assembler takes
+             * every hex digit that follows and would eat the next char. */
+            int byte = -1;
             switch (ch) {
                 case '\\': buffer[len++] = '\\'; break;
                 case '\'': buffer[len++] = '\''; break;
-                case '0':  buffer[len++] = '0' ; break;
                 case '`':  buffer[len++] = '`' ; break;
                 case '"':  buffer[len++] = '"' ; break;
                 case 'n':  buffer[len++] = 'n' ; break;
@@ -971,19 +974,38 @@ char *lexString(Lexer *l, char terminator, s64 *_real_len, int *_buffer_len) {
                 case 't':  buffer[len++] = 't' ; break;
                 case 'b':  buffer[len++] = 'b' ; break;
                 case 'f':  buffer[len++] = 'f' ; break;
-                case 'v':  
-                    buffer[len++] = 'x';
-                    buffer[len++] = '0';
-                    buffer[len++] = 'B';
+                case 'v':  byte = 0x0B; break;
+                case 'a':  byte = 0x07; break;
+                case 'e':  byte = 0x1B; break; /* GNU: ESC */
+                case '?':  len--; buffer[len++] = '?'; break;
+                case '0': case '1': case '2': case '3':
+                case '4': case '5': case '6': case '7': {
+                    int v = ch - '0';
+                    for (int d = 1; d < 3; ++d) {
+                        char o = lexPeek(l);
+                        if (o < '0' || o > '7') break;
+                        lexNextChar(l);
+                        v = v * 8 + (o - '0');
+                    }
+                    byte = v & 0xFF;
                     break;
-
+                }
                 case 'x':
-                case 'X':
-                    is_bytes = 1;
-                    buffer[len++] = 'x';
-                    buffer[len++] = toupper(lexNextChar(l));
-                    buffer[len++] = toupper(lexNextChar(l));
+                case 'X': {
+                    int v = 0, d = 0;
+                    for (; d < 2; ++d) {
+                        char h = lexPeek(l);
+                        if (!isxdigit((unsigned char)h)) break;
+                        lexNextChar(l);
+                        v = v * 16 + (isdigit((unsigned char)h)
+                                      ? h - '0' : (tolower(h) - 'a' + 10));
+                    }
+                    if (d == 0 && !(l->flags & CCF_PERMISSIVE)) {
+                        lexRaise(l, "`\\x` needs at least one hex digit");
+                    }
+                    byte = v;
                     break;
+                }
             default:
                 if (l->flags & CCF_PERMISSIVE) {
                     /* Absorb literally - the renderer just wants
@@ -992,6 +1014,11 @@ char *lexString(Lexer *l, char terminator, s64 *_real_len, int *_buffer_len) {
                     break;
                 }
                 lexRaise(l, "Invalid escape character: '\\%c'", (char)ch);
+            }
+            if (byte >= 0) {
+                buffer[len++] = '0' + ((byte >> 6) & 3);
+                buffer[len++] = '0' + ((byte >> 3) & 7);
+                buffer[len++] = '0' + (byte & 7);
             }
         } else {
             /* Because HC can have multi line strings, tabs or other escaped 
@@ -1015,9 +1042,9 @@ char *lexString(Lexer *l, char terminator, s64 *_real_len, int *_buffer_len) {
                     break;
                 case '\v':
                     buffer[len++] = '\\';
-                    buffer[len++] = 'x';
                     buffer[len++] = '0';
-                    buffer[len++] = 'B';
+                    buffer[len++] = '1';
+                    buffer[len++] = '3';
                     break;
                 default:
                     buffer[len++] = ch;
@@ -1029,9 +1056,7 @@ char *lexString(Lexer *l, char terminator, s64 *_real_len, int *_buffer_len) {
 done:
     /* XXX: Should raise exception if we run out of tokens as it is 
      * an unterminated string. */
-    if (!is_bytes) {
-        real_len++;
-    }
+    real_len++; /* the NUL */
     buffer[len] = '\0';
     *_real_len = real_len;
     *_buffer_len = len;
@@ -1065,7 +1090,23 @@ u64 lexCharConst(Lexer *l) {
         if (ch == '\\') {
             ch = lexNextChar(l);
             switch (ch) {
-                case '0':  char_const |= (unsigned long)'\0' << ((unsigned long)idx); break;
+                case '0': case '1': case '2': case '3':
+                case '4': case '5': case '6': case '7': {
+                    unsigned long v = ch - '0';
+                    for (int d = 1; d < 3; ++d) {
+                        char o = lexPeek(l);
+                        if (o < '0' || o > '7') break;
+                        lexNextChar(l);
+                        v = v * 8 + (o - '0');
+                    }
+                    char_const |= (v & 0xFF) << ((unsigned long)idx);
+                    break;
+                }
+                case '\\': char_const |= (unsigned long)'\\' << ((unsigned long)idx); break;
+                case 'a':  char_const |= (unsigned long)'\a' << ((unsigned long)idx); break;
+                case 'b':  char_const |= (unsigned long)'\b' << ((unsigned long)idx); break;
+                case 'e':  char_const |= (unsigned long)0x1B << ((unsigned long)idx); break;
+                case '?':  char_const |= (unsigned long)'?' << ((unsigned long)idx); break;
                 case '\'': char_const |= (unsigned long)'\'' << ((unsigned long)idx); break;
                 case '`':  char_const |= (unsigned long)'`'  << ((unsigned long)idx); break;
                 case '\"': char_const |= (unsigned long)'\"' << ((unsigned long)idx); break;
