@@ -1064,6 +1064,20 @@ void transpileAstInternal(Ast *ast, TranspileCtx *ctx, s64 *indent) {
         break;
     }
 
+    case AST_TERNARY: {
+        saved_indent = *indent;
+        *indent = 0;
+        aoStrCatFmt(buf, "(");
+        transpileAstInternal(ast->cond, ctx, indent);
+        aoStrCatFmt(buf, " ? ");
+        transpileAstInternal(ast->then, ctx, indent);
+        aoStrCatFmt(buf, " : ");
+        transpileAstInternal(ast->els, ctx, indent);
+        aoStrCatFmt(buf, ")");
+        *indent = saved_indent;
+        break;
+    }
+
     default: {
         loggerPanic("Unhandled ast: %s\n", astToString(ast));
         break;

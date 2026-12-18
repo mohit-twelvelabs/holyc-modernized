@@ -61,6 +61,12 @@
 #define TK_PRE_MINUS_MINUS 0x331
 #define TK_KEYWORD      0x332
 #define TK_COMMENT      0x333
+/* Preprocessor internals */
+#define TK_PP_MACRO       0x334 /* macro_defs entry: i64 is a PPMacro * */
+#define TK_PP_END         0x335 /* end of a macro expansion */
+#define TK_PP_EOA         0x336 /* end of an isolated expansion */
+#define TK_PP_PLACEMARKER 0x337 /* empty `##` operand */
+#define TK_HASH_HASH      0x338 /* `##` in a #define body */
 
 #define KW_CLASS       (1<<0) /* Easy to see if struct or union */
 #define KW_UNION       (1<<1)
@@ -148,6 +154,10 @@
 /* Compile-time type query: `typeof(<type or expr>)` folds to a string
  * literal naming the type, e.g. typeof(1+1) == "I64". */
 #define KW_TYPEOF       90
+#define KW_PP_ELIF_NDEF 91
+#define KW_PP_PRAGMA    92
+#define KW_PP_LINE      93
+#define KW_PP_WARNING   94
 
 /* Compiler Flags*/
 #define CCF_MULTI_CHAR_OP     (1<<0)
@@ -164,6 +174,8 @@
  * body). Used by the diagnostic renderer's per-line re-lexer,
  * which only needs to colourise, not validate. */
 #define CCF_PERMISSIVE        (1<<8)
+/* Lexing a #define body: `#` and `##` are operators, not directives */
+#define CCF_PP_BODY           (1<<9)
 
 #define LEXEME_RAW_PUNCT              (1<<0)
 #define LEXEME_ENCODE_PUNCT           (1<<1)
@@ -180,6 +192,8 @@ typedef struct Lexeme {
     int col;
     char *start;
     int ishex;
+    /* Preprocessor flags, PP_NOEXPAND: never expand this identifier */
+    int pp_flags;
     union {
         s64 i64;
         double f64;
@@ -229,6 +243,11 @@ typedef struct Lexer {
     int ishex;
     int collecting;
     int skip_else;
+    /* Preprocessor: tokens left by macro expansions (a stack), the
+     * macros currently being expanded and the #if nesting stack */
+    struct Vec *pp_pending;
+    struct Vec *pp_active;
+    struct Vec *pp_cond;
     char *builtin_root;
     List *files;
     List *all_source;/* This saves all of the files we see so we can free them later */
@@ -267,6 +286,7 @@ void lexPushFile(Lexer *l, AoStr *filename);
 void lexPushString(Lexer *l, char *name, char *src, s64 len);
 int lex(Lexer *l, Lexeme *le);
 Lexeme *lexToken(Map *macro_defs, Lexer *l);
+int lexIsTokenMacro(Lexeme *le);
 void lexemePrint(Lexeme *le);
 char *lexemeTypeToString(int tk_type);
 char *lexemePunctToString(s64 op);

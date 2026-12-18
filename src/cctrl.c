@@ -599,6 +599,11 @@ Lexeme *cctrlMaybeExpandToken(Cctrl *cc, Lexeme *token) {
 
     Lexeme *maybe_define = mapGetLen(cc->macro_defs, token->start, token->len);
     if (maybe_define) {
+        /* Token macros were expanded by the lexer; one that reaches
+         * here was deliberately left alone (painted) */
+        if (lexIsTokenMacro(maybe_define)) {
+            return token;
+        }
         if (cc->flags & CCTRL_PASTE_DEFINES) {
             return token;
         }

@@ -141,6 +141,7 @@ typedef enum AstKind {
     AST_UNOP          = 297,
     AST_TRY           = 298,  /* try { ... } catch <stmt> */
     AST_THROW         = 299,  /* throw(u64_value); */
+    AST_TERNARY       = 300,  /* cond ? then : els */
 } AstKind;
 
 /* @Cleanup
@@ -503,6 +504,7 @@ Ast *astCompountStatement(List *stmts);
 Ast *astFor(Ast *init, Ast *cond, Ast *step, Ast *body, AoStr *for_begin,
         AoStr *for_middle, AoStr *for_end);
 Ast *astIf(Ast *cond, Ast *then, Ast *els);
+Ast *astTernary(Ast *cond, Ast *then, Ast *els, AstType *type);
 Ast *astWhile(Ast *whilecond, Ast *whilebody, AoStr *while_begin,
         AoStr *while_end);
 Ast *astDoWhile(Ast *whilecond, Ast *whilebody, AoStr *while_begin, 

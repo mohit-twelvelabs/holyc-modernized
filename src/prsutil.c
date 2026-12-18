@@ -226,6 +226,9 @@ int astCanEval(Ast *ast, int *_ok, int is_float) {
 double evalFloatExprOrErr(Ast *ast, int *_ok) {
 #define eval evalFloatExprOrErr
     switch (ast->kind) {
+        case AST_TERNARY:
+            return eval(ast->cond, _ok) ? eval(ast->then, _ok)
+                                        : eval(ast->els, _ok);
         case AST_LITERAL: {
             if (astIsFloatType(ast->type)) {
                 return ast->f64;
@@ -355,6 +358,15 @@ s64 evalOneIntExprOrErr(Ast *LHS, Ast *RHS, AstBinOp op, int *_ok) {
 
 s64 evalIntConstExprOrErr(Ast *ast, int *_ok) {
     switch (ast->kind) {
+        case AST_TERNARY:
+            return evalIntConstExprOrErr(ast->cond, _ok)
+                   ? evalIntConstExprOrErr(ast->then, _ok)
+                   : evalIntConstExprOrErr(ast->els, _ok);
+        case AST_CAST:
+            if (astIsIntType(ast->type)) {
+                return evalIntConstExprOrErr(ast->operand, _ok);
+            }
+            break;
         case AST_LITERAL: {
             if (astIsIntType(ast->type)) {
                 return ast->i64;

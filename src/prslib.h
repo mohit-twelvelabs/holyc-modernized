@@ -5,6 +5,7 @@
 
 Ast *parseUnaryExpr(Cctrl *cc);
 Ast *parseExpr(Cctrl *cc, int prec);
+Ast *parseTernary(Cctrl *cc, Ast *cond);
 Ast *parseFunctionArguments(Cctrl *cc, char *fname, int len, s64 terminator);
 Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store);
 void parseDeclInternal(Cctrl *cc, Lexeme **tok, AstType **type);

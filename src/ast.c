@@ -524,6 +524,17 @@ Ast *astIf(Ast *cond, Ast *then, Ast *els) {
     return ast;
 }
 
+/* `cond ? then : els` - an expression, unlike AST_IF */
+Ast *astTernary(Ast *cond, Ast *then, Ast *els, AstType *type) {
+    Ast *ast = astNew();
+    ast->kind = AST_TERNARY;
+    ast->type = type;
+    ast->cond = cond;
+    ast->then = then;
+    ast->els = els;
+    return ast;
+}
+
 /* Sort the cases from low to high */
 static void astJumpTableSort(Ast **cases, int high, int low) {
     if (low < high) {
@@ -2062,6 +2073,13 @@ void _astToString(AoStr *str, Ast *ast, int depth) {
             }
             break;
 
+        case AST_TERNARY:
+            aoStrCatPrintf(str, "<ternary>\n");
+            _astToString(str,ast->cond,depth+1);
+            _astToString(str,ast->then,depth+1);
+            _astToString(str,ast->els,depth+1);
+            break;
+
         case AST_IF:
             aoStrCatPrintf(str, "<if_cond>\n");
             _astToString(str,ast->cond,depth+1);
@@ -2372,6 +2390,7 @@ char *astKindToString(AstKind kind) {
         case AST_LITERAL:       return "AST_LITERAL";
         case AST_ARRAY_INIT:    return "AST_ARRAY_INIT";
         case AST_IF:            return "AST_IF";
+        case AST_TERNARY:       return "AST_TERNARY";
         case AST_FOR:           return "AST_FOR";
         case AST_RETURN:        return "AST_RETURN";
         case AST_WHILE:         return "AST_WHILE";
@@ -2688,6 +2707,15 @@ static void _astLValueToString(AoStr *str, Ast *ast, u64 lexeme_flags) {
             break;
         }
 
+        case AST_TERNARY: {
+            _astLValueToString(str, ast->cond, lexeme_flags);
+            aoStrCatPrintf(str, " ? ");
+            _astLValueToString(str, ast->then, lexeme_flags);
+            aoStrCatPrintf(str, " : ");
+            _astLValueToString(str, ast->els, lexeme_flags);
+            break;
+        }
+
         case AST_BINOP: {
             const char *bin_op_str = astBinOpKindToString(ast->binop);
             _astLValueToString(str, ast->left, lexeme_flags);
@@ -2803,6 +2831,7 @@ const char *astKindToHumanReadable(Ast *ast) {
         case AST_FUNCALL: return "function call";
         case AST_ARRAY_INIT: return "array initialization";
         case AST_IF: return "if statement";
+        case AST_TERNARY: return "conditional expression";
         case AST_FOR: return "for loop";
         case AST_RETURN: return "return statement";
         case AST_TRY: return "try/catch statement";

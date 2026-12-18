@@ -2202,6 +2202,42 @@ IrValue *irLowerUnOp(IrCtx *ctx, Ast *ast) {
     return is_post ? cur : new_val;
 }
 
+/* `cond ? then : els`: branch, then merge the two values with a phi. */
+static IrValue *irLowerTernary(IrCtx *ctx, Ast *ast) {
+    IrBlock *then_block = irBlockNew();
+    IrBlock *else_block = irBlockNew();
+    IrBlock *end_block = irBlockNew();
+    int is_void = !ast->type || ast->type->kind == AST_TYPE_VOID;
+
+    irEmitCond(ctx, ast->cond, then_block, else_block);
+
+    irFnAddBlock(ctx->cur_func, then_block);
+    ctx->cur_block = then_block;
+    IrValue *then_val = irExpr(ctx, ast->then);
+    IrBlock *then_end = ctx->cur_block;
+    irBlockAddInstr(ctx, irJump(ctx->cur_func, then_end, end_block));
+
+    irFnAddBlock(ctx->cur_func, else_block);
+    ctx->cur_block = else_block;
+    IrValue *else_val = irExpr(ctx, ast->els);
+    IrBlock *else_end = ctx->cur_block;
+    irBlockAddInstr(ctx, irJump(ctx->cur_func, else_end, end_block));
+
+    irFnAddBlock(ctx->cur_func, end_block);
+    ctx->cur_block = end_block;
+
+    if (is_void || !then_val || !else_val) {
+        return irConstInt(IR_TYPE_I64, 0);
+    }
+
+    IrValue *result = irTmp(irConvertType(ast->type), ast->type->size);
+    IrInstr *phi = irPhi(result);
+    irBlockAddInstr(ctx, phi);
+    irAddPhiIncoming(phi, then_val, then_end);
+    irAddPhiIncoming(phi, else_val, else_end);
+    return result;
+}
+
 IrValue *irExpr(IrCtx *ctx, Ast *ast) {
     /* Variable references are SHARED Ast nodes stamped with their
      * declaration line - letting them touch the hint would attribute
@@ -2214,6 +2250,9 @@ IrValue *irExpr(IrCtx *ctx, Ast *ast) {
                            ctx->reuse_indirect);
     }
     switch (ast->kind) {
+        case AST_TERNARY:
+            return irLowerTernary(ctx, ast);
+
         case AST_BINOP: {
             if (astIsBinOpKind(ast, AST_BIN_OP_ASSIGN) ||
                     irBinOpIsCompoundAssign(ast->binop)) {
@@ -3053,6 +3092,7 @@ void irLowerAst(IrCtx *ctx, Ast *ast) {
         case AST_LVAR:
             break;
 
+        case AST_TERNARY:
         case AST_BINOP: {
             irExpr(ctx, ast);
             break;
@@ -3264,6 +3304,7 @@ static void irEscapeWalk(Ast *ast, Set *escape) {
             return;
         }
 
+        case AST_TERNARY:
         case AST_IF: {
             irEscapeWalk(ast->cond, escape);
             irEscapeWalk(ast->then, escape);

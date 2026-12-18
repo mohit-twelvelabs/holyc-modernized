@@ -1134,6 +1134,9 @@ static int parseGetPriority(Lexeme *tok) {
     case TK_OR_OR:
         return 13;
 
+    case '?':
+        return 14;
+
     case '=':
     case TK_ADD_EQU: 
     case TK_SUB_EQU: 
@@ -1307,6 +1310,52 @@ Ast *parseCreateBinaryOp(Cctrl *cc, AstBinOp operation, Ast *left, Ast *right) {
     return binop;
 }
 
+/* The type of `c ? a : b`, converting an operand when one is an
+ * integer and the other a float, as C's usual arithmetic conversions do. */
+static AstType *parseTernaryType(Cctrl *cc, Ast **then, Ast **els) {
+    AstType *t = (*then)->type;
+    AstType *e = (*els)->type;
+    /* Arrays (string literals included) decay to pointers */
+    if (t && t->kind == AST_TYPE_ARRAY) t = astMakePointerType(t->ptr);
+    if (e && e->kind == AST_TYPE_ARRAY) e = astMakePointerType(e->ptr);
+    if (!t) return e;
+    if (!e) return t;
+    int t_float = astIsFloatType(t);
+    int e_float = astIsFloatType(e);
+    if (t_float || e_float) {
+        if (t_float && e_float) return t->size >= e->size ? t : e;
+        if (t_float) { *els = astCast(*els, t); return t; }
+        *then = astCast(*then, e);
+        return e;
+    }
+    if (astIsIntType(t) && astIsIntType(e)) {
+        if (t->size == e->size) return t->issigned ? e : t;
+        return t->size > e->size ? t : e;
+    }
+    /* `p ? ptr : 0` */
+    if (astTypeIsPtr(t) && astIsIntType(e)) return t;
+    if (astTypeIsPtr(e) && astIsIntType(t)) return e;
+    if (t->kind == AST_TYPE_CLASS || t->kind == AST_TYPE_UNION) {
+        cctrlRaiseException(cc, "A conditional expression cannot yet produce "
+                "a class by value; use pointers");
+    }
+    return t;
+}
+
+Ast *parseTernary(Cctrl *cc, Ast *cond) {
+    Ast *then = parseExpr(cc, 16);
+    if (!then) {
+        cctrlRaiseException(cc, "Expected an expression after `?`");
+    }
+    cctrlTokenExpect(cc, ':');
+    Ast *els = parseExpr(cc, 15);
+    if (!els) {
+        cctrlRaiseException(cc, "Expected an expression after `:`");
+    }
+    AstType *type = parseTernaryType(cc, &then, &els);
+    return astTernary(cond, then, els, type);
+}
+
 Ast *parseExpr(Cctrl *cc, int prec) {
     Ast *LHS, *RHS;
     Lexeme *tok;
@@ -1384,6 +1433,11 @@ Ast *parseExpr(Cctrl *cc, int prec) {
             continue;
         }
 
+        if (tokenPunctIs(tok, '?')) {
+            LHS = parseTernary(cc, LHS);
+            continue;
+        }
+
         AstBinOp deconstructed_compound_op;
         compound_assign = parseCompoundAssign(tok, &deconstructed_compound_op);
         if (tokenPunctIs(tok, '=') || compound_assign) {
@@ -1395,7 +1449,9 @@ Ast *parseExpr(Cctrl *cc, int prec) {
         }
         
         next_prec = prec2;
-        if (tok->i64 == '=') {
+        /* Assignments are right associative, and their right hand side
+         * may be a conditional: `x += c ? a : b` */
+        if (tok->i64 == '=' || compound_assign) {
             next_prec++;
         }
 

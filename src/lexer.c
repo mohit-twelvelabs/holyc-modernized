@@ -62,7 +62,6 @@ MapType map_cstring_builtin_lexer_type = {
 };
 
 /* prototypes */
-int lexPreProcIf(Map *macro_defs, Lexer *l);
 
 static Arena lexeme_arena;
 static int lexeme_arena_init = 0;
@@ -170,6 +169,11 @@ static LexerType lexer_types[] = {
     {"#link",    KW_PP_LINK},
     {"#ifjit",   KW_PP_IF_JIT},
     {"#ifaot",   KW_PP_IF_AOT},
+    {"#elifndef", KW_PP_ELIF_NDEF},
+    {"#pragma",  KW_PP_PRAGMA},
+    {"#line",    KW_PP_LINE},
+    {"#warning", KW_PP_WARNING},
+    {"#include_next", KW_PP_INCLUDE},
 
     {"sizeof",   KW_SIZEOF},
     {"alignof",  KW_ALIGNOF},
@@ -321,6 +325,9 @@ void lexInit(Lexer *l, char *source, int flags) {
     l->seen_files = setNew(32, &set_cstring_type);
     l->collecting = 1;
     l->skip_else = 1;
+    l->pp_pending = NULL;
+    l->pp_active = NULL;
+    l->pp_cond = NULL;
     /* Default: no diagnostic engine wired up; lex errors fall
      * back to loggerPanic. cctrlInitParse plugs the real Cctrl
      * in when this lexer is being driven by a real parse. */
@@ -1136,9 +1143,20 @@ LexerType *lexPreProcDirective(Lexer *l) {
         return NULL;
     }
 
-    char buffer[32];
+    /* `# 12 "file.c"` line markers (as `cc -E` writes them) */
+    if (le.tk_type == TK_I64) {
+        while (*l->ptr != '\0' && *l->ptr != '\n') l->ptr++;
+        return NULL;
+    }
+
+    char buffer[64];
     s64 len = snprintf(buffer,sizeof(buffer),"#%.*s",le.len,le.start);
     LexerType *type = mapGetLen(l->symbol_table,buffer,len);
+    if (!type && (l->flags & CCF_PERMISSIVE)) {
+        /* Unknown directives inside skipped #if regions are ignored */
+        while (*l->ptr != '\0' && *l->ptr != '\n') l->ptr++;
+        return NULL;
+    }
     if (!type) {
         lexRaise(l, "invalid preprocessor directive '%s'", buffer);
     }
@@ -1442,6 +1460,16 @@ static int lexCore(Lexer *l, Lexeme *le) {
                     lexemeAssignOp(le,start,1,ch,l->lineno);
                     return 1;
                 }
+                /* Inside a #define body `#` stringifies and `##` pastes */
+                if (l->flags & CCF_PP_BODY) {
+                    if (lexPeekMatch(l,'#')) {
+                        lexNextChar(l);
+                        lexemeAssignOp(le,start,2,TK_HASH_HASH,l->lineno);
+                    } else {
+                        lexemeAssignOp(le,start,1,ch,l->lineno);
+                    }
+                    return 1;
+                }
                 type = lexPreProcDirective(l);
                 if (type == NULL) {
                     /* Skipped directive (#help_index et al) - the
@@ -1465,6 +1493,7 @@ static int lexCore(Lexer *l, Lexeme *le) {
                 lexemeAssignOp(le,start,1,ch,l->lineno);
                 return 1;
             }
+            case '?':
             case '~':
             case '(':
             case ')':
@@ -1504,6 +1533,7 @@ static int lexCore(Lexer *l, Lexeme *le) {
 }
 
 int lex(Lexer *l, Lexeme *le) {
+    le->pp_flags = 0;
     int rc = lexCore(l, le);
     if (rc != 1) return rc;
     le->line = l->tok_start_line;
@@ -1622,90 +1652,618 @@ static void lexLink(Lexer *l) {
     }
 }
 
-Lexeme *lexDefine(Map *macro_defs, Lexer *l) {
-    int tk_type,iters;
-    Lexeme next,*start,*end,*expanded,*macro;
-    AoStr *ident;
-    Vec *tokens = lexemeVecNew();
+/* ==========================================================================
+ * The preprocessor.
+ *
+ * TempleOS' HolyC treats #define as plain text substitution. This
+ * implementation used to fold every #define down to one constant
+ * token. Both behaviours are kept:
+ *
+ *  - An object-like macro whose body is a constant expression (numbers,
+ *    strings, operators and other constant macros) is still folded to a
+ *    single literal, exactly as before.
+ *  - Everything else (function-like macros, variadic macros, macros
+ *    whose bodies name types/keywords/identifiers) is stored as a token
+ *    list and expanded the way a C preprocessor expands it: `#`
+ *    stringification, `##` pasting, `__VA_ARGS__`, GNU `, ## __VA_ARGS__`
+ *    and `name...`, and the "painted blue" rule that stops a macro from
+ *    expanding inside its own expansion.
+ *
+ * Conditionals nest properly through a stack, so a `#if` inside a
+ * skipped `#if 0` stays skipped.
+ * ========================================================================== */
 
-    tk_type = -1;
-    /* <ident> <value> */
+#define PP_NOEXPAND (1<<0)
+
+/* Bits of a conditional-stack entry */
+#define PP_COND_TAKEN  (1<<0) /* Some branch of this #if has been taken */
+#define PP_COND_ELSE   (1<<1) /* #else has been seen */
+
+typedef struct PPMacro {
+    char *name;
+    int is_func;
+    int variadic;     /* the last parameter collects the remaining args */
+    int nparams;
+    char **params;
+    int *param_lens;
+    Vec *body;        /* Lexeme * */
+} PPMacro;
+
+static Lexeme *ppMarker(int tk_type, void *payload) {
+    Lexeme *le = lexemeNew("", 0);
+    le->tk_type = tk_type;
+    le->i64 = (s64)payload;
+    le->pp_flags = 0;
+    return le;
+}
+
+static void ppEnsureState(Lexer *l) {
+    if (!l->pp_pending) l->pp_pending = lexemeVecNew();
+    if (!l->pp_active)  l->pp_active  = lexemeVecNew();
+    if (!l->pp_cond)    l->pp_cond    = vecNew(&vec_long_type);
+}
+
+static int ppIsActive(Lexer *l, PPMacro *m) {
+    for (u64 i = 0; i < l->pp_active->size; ++i) {
+        if (l->pp_active->entries[i] == (void *)m) return 1;
+    }
+    return 0;
+}
+
+static void ppDeactivate(Lexer *l, PPMacro *m) {
+    for (s64 i = (s64)l->pp_active->size - 1; i >= 0; --i) {
+        if (l->pp_active->entries[i] == (void *)m) {
+            vecRemoveAt(l->pp_active, (u64)i);
+            return;
+        }
+    }
+}
+
+static PPMacro *ppLookup(Map *defs, Lexeme *t) {
+    if (t->tk_type != TK_IDENT || (t->pp_flags & PP_NOEXPAND)) return NULL;
+    Lexeme *m = mapGetLen(defs, t->start, t->len);
+    if (m && m->tk_type == TK_PP_MACRO) return (PPMacro *)m->i64;
+    return NULL;
+}
+
+int lexIsTokenMacro(Lexeme *le) {
+    return le && le->tk_type == TK_PP_MACRO;
+}
+
+/* Next token: whatever an expansion left pending, else the source. */
+static Lexeme *ppRaw(Lexer *l) {
+    int ok = 0;
+    while (l->pp_pending->size) {
+        Lexeme *t = vecPop(l->pp_pending, &ok);
+        if (t->tk_type == TK_PP_END) {
+            ppDeactivate(l, (PPMacro *)t->i64);
+            continue;
+        }
+        return t;
+    }
+    Lexeme le;
+    memset(&le, 0, sizeof(le));
+    if (!lex(l, &le)) return NULL;
+    return lexemeCopy(&le);
+}
+
+static int ppIsPaste(Lexeme *t) {
+    return t->tk_type == TK_PUNCT && t->i64 == TK_HASH_HASH;
+}
+
+static int ppParamIndex(PPMacro *m, Lexeme *t) {
+    if (!m->is_func) return -1;
+    if (t->tk_type != TK_IDENT && t->tk_type != TK_KEYWORD) return -1;
+    for (int i = 0; i < m->nparams; ++i) {
+        if (m->param_lens[i] == t->len &&
+            !memcmp(m->params[i], t->start, t->len)) return i;
+    }
+    return -1;
+}
+
+/* The spelling of a token as it appeared in the source. */
+static void ppTokText(AoStr *buf, Lexeme *t) {
+    switch (t->tk_type) {
+        case TK_STR:
+            aoStrCatPrintf(buf, "\"%.*s\"", t->len, t->start);
+            break;
+        case TK_CHAR_CONST:
+            aoStrCatPrintf(buf, "'%.*s'", t->len, t->start);
+            break;
+        default:
+            aoStrCatLen(buf, t->start, t->len);
+            break;
+    }
+}
+
+static Lexeme *ppCopyAt(Lexeme *t, Lexeme *site) {
+    Lexeme *c = lexemeCopy(t);
+    c->line = site->line;
+    c->col = site->col;
+    return c;
+}
+
+/* `#arg` */
+static Lexeme *ppStringify(Vec *arg, Lexeme *site) {
+    AoStr *raw = aoStrNew();
+    for (u64 i = 0; i < arg->size; ++i) {
+        Lexeme *t = arg->entries[i];
+        if (i > 0) {
+            Lexeme *p = arg->entries[i-1];
+            if (p->start + p->len != t->start) aoStrCatLen(raw, " ", 1);
+        }
+        ppTokText(raw, t);
+    }
+    AoStr *esc = aoStrNew();
+    s64 real_len = 0;
+    for (u64 i = 0; i < raw->len; ++i) {
+        char ch = raw->data[i];
+        if (ch == '"' || ch == '\\') aoStrCatLen(esc, "\\", 1);
+        aoStrCatLen(esc, &ch, 1);
+        real_len++;
+    }
+    Lexeme *le = lexemeNew(strndup(esc->data, esc->len), (int)esc->len);
+    le->tk_type = TK_STR;
+    le->i64 = real_len;
+    le->line = site->line;
+    le->col = site->col;
+    le->pp_flags = 0;
+    aoStrRelease(raw);
+    aoStrRelease(esc);
+    return le;
+}
+
+/* `a ## b`: glue the spellings together and lex the result again. */
+static void ppPaste(Lexeme *a, Lexeme *b, Lexeme *site, Vec *out) {
+    AoStr *buf = aoStrNew();
+    ppTokText(buf, a);
+    ppTokText(buf, b);
+    char *src = strndup(buf->data, buf->len);
+    aoStrRelease(buf);
+
+    Lexer tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    lexInit(&tmp, src, CCF_PRE_PROC);
+    Lexeme le;
+    while (1) {
+        memset(&le, 0, sizeof(le));
+        if (!lex(&tmp, &le)) break;
+        Lexeme *c = lexemeCopy(&le);
+        c->line = site->line;
+        c->col = site->col;
+        vecPush(out, c);
+    }
+}
+
+static Vec *ppExpandList(Lexer *l, Map *defs, Vec *in);
+static int ppTryExpand(Lexer *l, Map *defs, PPMacro *m, Lexeme *name);
+
+/* Collect `( a, b, ... )` after a function-like macro's name. Returns
+ * NULL - with the lookahead pushed back - when the name is not followed
+ * by `(`, in which case it is not an invocation. */
+static Vec *ppCollectArgs(Lexer *l, PPMacro *m, Lexeme *name) {
+    Lexeme *t = ppRaw(l);
+    if (!t || !tokenPunctIs(t, '(')) {
+        if (t) vecPush(l->pp_pending, t);
+        return NULL;
+    }
+
+    Vec *args = lexemeVecNew();
+    Vec *cur = lexemeVecNew();
+    int depth = 0;
+
+    for (;;) {
+        t = ppRaw(l);
+        if (!t || t->tk_type == TK_PP_EOA) {
+            lexRaise(l, "Unterminated call to macro `%s` started on line %d",
+                     m->name, name->line);
+        }
+        if (tokenPunctIs(t, '(')) {
+            depth++;
+        } else if (tokenPunctIs(t, ')')) {
+            if (depth == 0) {
+                vecPush(args, cur);
+                break;
+            }
+            depth--;
+        } else if (tokenPunctIs(t, ',') && depth == 0 &&
+                   !(m->variadic && (int)args->size == m->nparams - 1)) {
+            vecPush(args, cur);
+            cur = lexemeVecNew();
+            continue;
+        }
+        vecPush(cur, t);
+    }
+
+    /* `F()` for a macro without parameters passes no arguments */
+    if (m->nparams == 0 && args->size == 1 &&
+        ((Vec *)args->entries[0])->size == 0) {
+        args->size = 0;
+    }
+    /* The variadic part may be left off entirely: `LOG("x")` */
+    if (m->variadic && (int)args->size == m->nparams - 1) {
+        vecPush(args, lexemeVecNew());
+    }
+    if ((int)args->size != m->nparams) {
+        lexRaise(l, "Macro `%s` expects %d argument%s but got %d",
+                 m->name, m->nparams, m->nparams == 1 ? "" : "s",
+                 (int)args->size);
+    }
+    return args;
+}
+
+static void ppPushAll(Vec *out, Vec *in, Lexeme *site) {
+    for (u64 i = 0; i < in->size; ++i) {
+        vecPush(out, ppCopyAt(in->entries[i], site));
+    }
+}
+
+static void ppSubstitute(Lexer *l, Map *defs, PPMacro *m, Vec *args,
+                         Lexeme *site, Vec *out)
+{
+    Vec *body = m->body;
+    u64 n = body->size;
+    Vec **expanded = NULL;
+    Lexeme *placemarker = ppMarker(TK_PP_PLACEMARKER, NULL);
+
+    if (m->nparams) expanded = calloc(m->nparams, sizeof(Vec *));
+
+    for (u64 i = 0; i < n; ++i) {
+        Lexeme *t = body->entries[i];
+        int idx;
+
+        /* #param */
+        if (m->is_func && tokenPunctIs(t, '#') && i + 1 < n &&
+            (idx = ppParamIndex(m, body->entries[i+1])) >= 0)
+        {
+            vecPush(out, ppStringify(args->entries[idx], site));
+            i++;
+            continue;
+        }
+
+        /* lhs ## rhs */
+        if (ppIsPaste(t) && i + 1 < n) {
+            int ok = 0;
+            Lexeme *lhs = out->size ? vecPop(out, &ok) : placemarker;
+            Lexeme *r = body->entries[++i];
+            int ridx = ppParamIndex(m, r);
+            Vec *rtoks;
+            if (ridx >= 0) {
+                rtoks = args->entries[ridx];
+            } else {
+                rtoks = lexemeVecNew();
+                vecPush(rtoks, r);
+            }
+
+            /* GNU: `, ## __VA_ARGS__` drops the comma when there is
+             * nothing to pass on */
+            if (tokenPunctIs(lhs, ',') && ridx >= 0 && m->variadic &&
+                ridx == m->nparams - 1)
+            {
+                if (rtoks->size == 0) continue;
+                vecPush(out, lhs);
+                ppPushAll(out, rtoks, site);
+                continue;
+            }
+
+            if (rtoks->size == 0) {
+                vecPush(out, lhs);
+                continue;
+            }
+            if (lhs->tk_type == TK_PP_PLACEMARKER) {
+                ppPushAll(out, rtoks, site);
+                continue;
+            }
+            ppPaste(lhs, rtoks->entries[0], site, out);
+            for (u64 j = 1; j < rtoks->size; ++j) {
+                vecPush(out, ppCopyAt(rtoks->entries[j], site));
+            }
+            continue;
+        }
+
+        idx = ppParamIndex(m, t);
+        if (idx >= 0) {
+            Vec *a = args->entries[idx];
+            int next_is_paste = i + 1 < n && ppIsPaste(body->entries[i+1]);
+            if (next_is_paste) {
+                /* Operands of ## are not macro-expanded first */
+                if (a->size == 0) vecPush(out, placemarker);
+                else              ppPushAll(out, a, site);
+            } else {
+                if (!expanded[idx]) expanded[idx] = ppExpandList(l, defs, a);
+                ppPushAll(out, expanded[idx], site);
+            }
+            continue;
+        }
+
+        vecPush(out, ppCopyAt(t, site));
+    }
+
+    /* Drop placemarkers that nothing was pasted onto */
+    u64 w = 0;
+    for (u64 i = 0; i < out->size; ++i) {
+        Lexeme *t = out->entries[i];
+        if (t->tk_type != TK_PP_PLACEMARKER) out->entries[w++] = t;
+    }
+    out->size = w;
+    free(expanded);
+}
+
+/* Expand `name` (already known to be an inactive token macro). The
+ * expansion is pushed back onto the pending stack so it is rescanned
+ * together with whatever follows it. */
+static int ppTryExpand(Lexer *l, Map *defs, PPMacro *m, Lexeme *name) {
+    Vec *args = NULL;
+    if (m->is_func) {
+        args = ppCollectArgs(l, m, name);
+        if (!args) return 0;
+    }
+    Vec *out = lexemeVecNew();
+    ppSubstitute(l, defs, m, args, name, out);
+
+    vecPush(l->pp_pending, ppMarker(TK_PP_END, m));
+    for (s64 i = (s64)out->size - 1; i >= 0; --i) {
+        vecPush(l->pp_pending, out->entries[i]);
+    }
+    vecPush(l->pp_active, m);
+    return 1;
+}
+
+/* A folded constant macro as a token with a spelling of its own, so it
+ * can be stringified or pasted after substitution. */
+static Lexeme *ppConstToken(Lexeme *macro, Lexeme *site) {
+    Lexeme *c = lexemeCopy(macro);
+    char buf[64];
+    int len = 0;
+    switch (macro->tk_type) {
+        case TK_I64:
+            len = snprintf(buf, sizeof(buf), "%lld", (long long)macro->i64);
+            break;
+        case TK_F64:
+            len = snprintf(buf, sizeof(buf), "%.17g", macro->f64);
+            break;
+        default:
+            break;
+    }
+    if (len > 0) {
+        c->start = strndup(buf, len);
+        c->len = len;
+        c->ishex = 0;
+    }
+    c->line = site->line;
+    c->col = site->col;
+    c->pp_flags = 0;
+    return c;
+}
+
+/* Fully macro-expand a token list in isolation (macro arguments and
+ * `#if` lines). */
+static Vec *ppExpandList(Lexer *l, Map *defs, Vec *in) {
+    Vec *saved = l->pp_pending;
+    l->pp_pending = lexemeVecNew();
+    vecPush(l->pp_pending, ppMarker(TK_PP_EOA, NULL));
+    for (s64 i = (s64)in->size - 1; i >= 0; --i) {
+        vecPush(l->pp_pending, lexemeCopy(in->entries[i]));
+    }
+
+    Vec *out = lexemeVecNew();
+    for (;;) {
+        Lexeme *t = ppRaw(l);
+        if (!t || t->tk_type == TK_PP_EOA) break;
+        PPMacro *pm = ppLookup(defs, t);
+        if (pm) {
+            if (ppIsActive(l, pm)) {
+                t->pp_flags |= PP_NOEXPAND;
+            } else if (ppTryExpand(l, defs, pm, t)) {
+                continue;
+            }
+        } else if (t->tk_type == TK_IDENT && !(t->pp_flags & PP_NOEXPAND)) {
+            Lexeme *cm = mapGetLen(defs, t->start, t->len);
+            if (cm && (cm->tk_type == TK_I64 || cm->tk_type == TK_F64 ||
+                       cm->tk_type == TK_STR || cm->tk_type == TK_CHAR_CONST)) {
+                t = ppConstToken(cm, t);
+            }
+        }
+        vecPush(out, t);
+    }
+    l->pp_pending = saved;
+    return out;
+}
+
+/* Can an object-like body be folded to one constant? Only if it is made
+ * of literals, operators and other constant macros. */
+static int ppBodyIsConstant(Map *macro_defs, Vec *tokens) {
+    int saw_literal = 0;
+    for (u64 i = 0; i < tokens->size; ++i) {
+        Lexeme *t = tokens->entries[i];
+        switch (t->tk_type) {
+            case TK_I64: case TK_F64: case TK_STR: case TK_CHAR_CONST:
+                saw_literal = 1;
+                break;
+            case TK_IDENT: {
+                Lexeme *m = mapGetLen(macro_defs, t->start, t->len);
+                if (!m) return 0;
+                switch (m->tk_type) {
+                    case TK_I64: case TK_F64: case TK_STR: case TK_CHAR_CONST:
+                        saw_literal = 1;
+                        break;
+                    default:
+                        return 0;
+                }
+                break;
+            }
+            case TK_PUNCT:
+                switch (t->i64) {
+                    case '#': case TK_HASH_HASH: case '{': case '}':
+                    case ';': case '[': case ']': case ',': case '=':
+                    case '.': case TK_ARROW: case TK_PLUS_PLUS:
+                    case TK_MINUS_MINUS: case TK_ADD_EQU: case TK_SUB_EQU:
+                    case TK_MUL_EQU: case TK_DIV_EQU: case TK_MOD_EQU:
+                    case TK_AND_EQU: case TK_OR_EQU: case TK_XOR_EQU:
+                    case TK_SHL_EQU: case TK_SHR_EQU:
+                        return 0;
+                }
+                break;
+            default:
+                return 0;
+        }
+    }
+    return saw_literal;
+}
+
+/* Read the rest of a directive line, joining `\`-continued lines. */
+static Vec *ppReadLine(Lexer *l) {
+    Vec *tokens = lexemeVecNew();
+    Lexeme next;
+    int saved = l->flags;
+    l->flags |= CCF_ACCEPT_NEWLINES | CCF_PP_BODY;
+    for (;;) {
+        memset(&next, 0, sizeof(next));
+        if (!lex(l, &next)) break;
+        if (tokenPunctIs(&next, '\n') || tokenPunctIs(&next, '\r')) break;
+        if (tokenPunctIs(&next, '\\')) {
+            memset(&next, 0, sizeof(next));
+            if (!lex(l, &next)) break;
+            if (tokenPunctIs(&next, '\r')) {
+                memset(&next, 0, sizeof(next));
+                if (!lex(l, &next)) break;
+            }
+            if (!tokenPunctIs(&next, '\n')) {
+                l->flags = saved;
+                lexRaise(l, "Expected a newline after `\\` in a directive");
+            }
+            continue;
+        }
+        vecPush(tokens, lexemeCopy(&next));
+    }
+    l->flags = saved;
+    return tokens;
+}
+
+static void ppAddTokenMacro(Map *macro_defs, PPMacro *m) {
+    Lexeme *entry = lexemeNew(m->name, (int)strlen(m->name));
+    entry->tk_type = TK_PP_MACRO;
+    entry->i64 = (s64)m;
+    entry->pp_flags = 0;
+    mapRemove(macro_defs, m->name);
+    mapAdd(macro_defs, m->name, entry);
+}
+
+Lexeme *lexDefine(Map *macro_defs, Lexer *l) {
+    Lexeme next, *start, *end, *expanded, *macro;
+    AoStr *ident;
+    Vec *tokens;
+    int tk_type = -1;
+
+    memset(&next, 0, sizeof(next));
     lex(l, &next);
-    if (next.tk_type != TK_IDENT) {
+    if (next.tk_type != TK_IDENT && next.tk_type != TK_KEYWORD) {
         lexRaise(l,
                 "Syntax is: #define <TK_IDENT> <value> got %s",
                 lexemeToString(&next));
     }
-
     ident = aoStrDupRaw(next.start, next.len);
+
     /* The `(` has to touch the name: `#define X (1 + 2)` is a value. */
     if (lexPeekMatch(l, '(')) {
-        /* The rest of the line would only parse as a second error */
-        while (*l->ptr && *l->ptr != '\n') l->ptr++;
-        lexRaise(l,
-                "Function-like macros are not supported: `#define %s(...)`; "
-                "#define takes a name and a constant value",
-                ident->data);
+        PPMacro *m = calloc(1, sizeof(PPMacro));
+        int cap = 8;
+        m->name = ident->data;
+        m->is_func = 1;
+        m->params = malloc(sizeof(char *) * cap);
+        m->param_lens = malloc(sizeof(int) * cap);
+
+        lex(l, &next); /* ( */
+        for (;;) {
+            memset(&next, 0, sizeof(next));
+            if (!lex(l, &next)) lexRaise(l, "Unterminated macro parameter list");
+            if (tokenPunctIs(&next, ')')) break;
+            if (m->nparams == cap) {
+                cap *= 2;
+                m->params = realloc(m->params, sizeof(char *) * cap);
+                m->param_lens = realloc(m->param_lens, sizeof(int) * cap);
+            }
+            if (next.tk_type == TK_PUNCT && next.i64 == TK_ELLIPSIS) {
+                m->params[m->nparams] = "__VA_ARGS__";
+                m->param_lens[m->nparams] = 11;
+                m->nparams++;
+                m->variadic = 1;
+            } else if (next.tk_type == TK_IDENT || next.tk_type == TK_KEYWORD) {
+                m->params[m->nparams] = strndup(next.start, next.len);
+                m->param_lens[m->nparams] = next.len;
+                m->nparams++;
+            } else {
+                lexRaise(l, "Invalid parameter in macro `%s`: %s",
+                         ident->data, lexemeToString(&next));
+            }
+            memset(&next, 0, sizeof(next));
+            lex(l, &next);
+            /* GNU named variadic: `#define LOG(fmt, args...)` */
+            if (next.tk_type == TK_PUNCT && next.i64 == TK_ELLIPSIS) {
+                m->variadic = 1;
+                memset(&next, 0, sizeof(next));
+                lex(l, &next);
+            }
+            if (tokenPunctIs(&next, ')')) break;
+            if (!tokenPunctIs(&next, ',')) {
+                lexRaise(l, "Expected `,` or `)` in parameters of macro `%s`",
+                         ident->data);
+            }
+        }
+        m->body = ppReadLine(l);
+        ppAddTokenMacro(macro_defs, m);
+        return NULL;
     }
-    /* A define must be on one line a \n determines the end of a define */
-    l->flags |= CCF_ACCEPT_NEWLINES;
-    iters = 0;
-    do {
-        iters++;
-        if (!lex(l, &next)) break;
 
-        if (next.tk_type == TK_IDENT) {
-            if ((macro = mapGetLen(macro_defs,next.start,next.len)) != NULL) {
-                vecPush(tokens, lexemeCopy(macro));
-                tk_type = macro->tk_type;
-                continue;
-            }
-        }
-
-        if (tk_type == -1) {
-            switch (next.tk_type) {
-                case TK_F64:
-                case TK_I64:
-                case TK_STR: 
-                case TK_CHAR_CONST:
-                    tk_type = next.tk_type;
-                    break;
-            }
-        }
-        if (!tokenPunctIs(&next,'\n') && !tokenPunctIs(&next,'\0')) {
-            vecPush(tokens, lexemeCopy(&next));
-        }
-    } while (!tokenPunctIs(&next,'\n') && !tokenPunctIs(&next,'\0'));
-    /* Turn off the flag */
-    l->flags &= ~CCF_ACCEPT_NEWLINES;
+    tokens = ppReadLine(l);
 
     if (tokens->size == 0) {
         /* `#define NAME` then newline/EOF: a bare flag define. */
-        mapAdd(macro_defs,ident->data,lexemeSentinal());
+        mapAdd(macro_defs, ident->data, lexemeSentinal());
         vecRelease(tokens);
         return NULL;
     }
-    start = tokens->entries[0]; 
+
+    if (!ppBodyIsConstant(macro_defs, tokens)) {
+        PPMacro *m = calloc(1, sizeof(PPMacro));
+        m->name = ident->data;
+        m->body = tokens;
+        ppAddTokenMacro(macro_defs, m);
+        return NULL;
+    }
+
+    /* Constant body: substitute constant macros and fold. */
+    Vec *folded = lexemeVecNew();
+    for (u64 i = 0; i < tokens->size; ++i) {
+        Lexeme *t = tokens->entries[i];
+        if (t->tk_type == TK_IDENT &&
+            (macro = mapGetLen(macro_defs, t->start, t->len)) != NULL)
+        {
+            vecPush(folded, lexemeCopy(macro));
+            if (tk_type == -1) tk_type = macro->tk_type;
+            continue;
+        }
+        if (tk_type == -1) {
+            switch (t->tk_type) {
+                case TK_F64: case TK_I64: case TK_STR: case TK_CHAR_CONST:
+                    tk_type = t->tk_type;
+                    break;
+            }
+        }
+        vecPush(folded, t);
+    }
+    vecRelease(tokens);
+    tokens = folded;
+
+    start = tokens->entries[0];
     end = tokens->entries[tokens->size - 1];
-
-    if (start == end && iters == 1) {
-        mapAdd(macro_defs,ident->data,lexemeSentinal());
-        vecRelease(tokens);
-        return NULL;
-    }
-
-    if (tk_type == -1) {
-        lexRaise(l,
-                "Error while parsing #define %s; #define must be a numerical expression or a string",
-                ident->data);
-    }
 
     if (start == end) {
         expanded = lexemeCopy(start);
         mapAdd(macro_defs,ident->data,expanded);
     } else {
-        /* XXX: this is a hack as sometimes the number of tokens in a macro 
-         * will exceed what is allowed in our ring buffer. Conveniently Vec 
+        /* XXX: this is a hack as sometimes the number of tokens in a macro
+         * will exceed what is allowed in our ring buffer. Conveniently Vec
          * has some fields we can use. */
         cctrlInitMacroProcessor(macro_proccessor);
         macro_proccessor->token_buffer->entries = (Lexeme **)tokens->entries;
@@ -1715,6 +2273,7 @@ Lexeme *lexDefine(Map *macro_defs, Lexer *l) {
         Ast *ast = parseExpr(macro_proccessor,16);
         expanded = lexemeNew(start->start,end->len-start->len);
         expanded->tk_type = tk_type;
+        expanded->pp_flags = 0;
         if (tk_type == TK_STR) {
             if (!ast && start->tk_type == TK_STR) {
                 expanded->start = strndup(start->start,start->len);
@@ -1752,8 +2311,9 @@ void lexUndef(Map *macro_defs, Lexer *l) {
     char tmp[256];
     int tmp_len = 0;
 
+    memset(&next, 0, sizeof(next));
     lex(l, &next);
-    if (next.tk_type != TK_IDENT) {
+    if (next.tk_type != TK_IDENT && next.tk_type != TK_KEYWORD) {
         lexRaise(l, "Syntax is: #undef <TK_IDENT>");
     }
     tmp_len = snprintf(tmp,sizeof(tmp),"%.*s",
@@ -1762,105 +2322,96 @@ void lexUndef(Map *macro_defs, Lexer *l) {
     mapRemove(macro_defs,tmp);
 }
 
-int lexPreProcIf(Map *macro_defs, Lexer *l) {
-    int tk_type,should_collect,in_defined;
-    Vec *macro_tokens;
-    Lexeme next,*start,*end,*expanded,*macro;
+/* Evaluate the expression of an `#if` / `#elif`. */
+static int ppEvalIf(Map *macro_defs, Lexer *l) {
+    Vec *raw = ppReadLine(l);
+    Vec *pre = lexemeVecNew();
+    int tk_type = TK_I64;
 
-    tk_type = -1;
-    should_collect = 0;
-    in_defined = 0;
-    macro_tokens = lexemeVecNew();
-
-    /* An if must be on one line a \n determines the end of a define */
-    l->flags |= CCF_ACCEPT_NEWLINES;
-
-    if (!lex(l,&next)) {
-        lexRaise(l, "Run out of tokens");
+    if (raw->size == 0) {
+        lexRaise(l, "a #if must evaluate some expression");
     }
 
-    while (!tokenPunctIs(&next,'\n') && !tokenPunctIs(&next,'\0')){ 
-        if (tokenPunctIs(&next,'\\')) {
-            if (!lex(l,&next)) break;
-            if (!tokenPunctIs(&next,'\n')) {
-                lexRaise(l,
-                        "Invalid use of '\\' should be `\\ \\n` got %s",
-                        lexemeToString(&next));
+    /* `defined X` / `defined(X)` and `__has_include(...)` first: their
+     * operands must not be macro-expanded. */
+    for (u64 i = 0; i < raw->size; ++i) {
+        Lexeme *t = raw->entries[i];
+        int is_defined = (t->tk_type == TK_KEYWORD && t->i64 == KW_DEFINED) ||
+                         (t->tk_type == TK_IDENT && t->len == 7 &&
+                          !memcmp(t->start, "defined", 7));
+        int is_has = t->tk_type == TK_IDENT &&
+                     ((t->len == 13 && !memcmp(t->start, "__has_include", 13)) ||
+                      (t->len == 18 && !memcmp(t->start, "__has_include_next", 18)) ||
+                      (t->len == 15 && !memcmp(t->start, "__has_attribute", 15)) ||
+                      (t->len == 14 && !memcmp(t->start, "__has_builtin", 14)) ||
+                      (t->len == 14 && !memcmp(t->start, "__has_feature", 14)) ||
+                      (t->len == 16 && !memcmp(t->start, "__has_extension", 16)));
+        if (is_defined) {
+            int paren = 0;
+            Lexeme *name = NULL;
+            if (i + 1 < raw->size && tokenPunctIs(raw->entries[i+1], '(')) {
+                paren = 1;
+                i++;
             }
-            if (!lex(l,&next)) break;
-        } 
-
-        if (next.tk_type == TK_IDENT) {
-            macro = mapGetLen(macro_defs,next.start,next.len);
-            if (in_defined) {
-                /* `defined(X)` works by presence: the parser sees
-                 * `defined()` for an undefined X (the identifier is
-                 * dropped) and `defined(<value>)` for a defined one.
-                 * Don't substitute literals here. */
-                if (macro != NULL) vecPush(macro_tokens,lexemeCopy(macro));
-            } else if (macro != NULL && macro->tk_type != -1) {
-                vecPush(macro_tokens,lexemeCopy(macro));
-                tk_type = macro->tk_type;
-            } else {
-                /* Valueless flag macros (`#define FOO`, the builtin
-                 * platform defines - stored as sentinels) count as 1;
-                 * undefined identifiers count as 0, as in C.
-                 * Substituting a literal keeps the expression
-                 * well-formed either way. */
-                Lexeme *lit = lexemeCopy(&next);
-                lit->tk_type = TK_I64;
-                lit->i64 = (macro != NULL);
-                vecPush(macro_tokens,lit);
-                if (tk_type == -1) tk_type = TK_I64;
-            }
-            if (!lex(l,&next)) break;
-            /* Re-check the loop condition rather than falling through:
-             * if the identifier was the last token on the line, the
-             * unconditional advance at the bottom of the loop would
-             * swallow the newline and start consuming the NEXT source
-             * line into this expression. */
+            if (i + 1 < raw->size) name = raw->entries[++i];
+            if (paren && i + 1 < raw->size &&
+                tokenPunctIs(raw->entries[i+1], ')')) i++;
+            Lexeme *lit = lexemeCopy(t);
+            lit->tk_type = TK_I64;
+            lit->i64 = name && mapGetLen(macro_defs, name->start, name->len) != NULL;
+            vecPush(pre, lit);
             continue;
         }
-
-        if (tk_type == -1) {
-            switch (next.tk_type) {
-                case TK_F64:
-                case TK_I64:
-                case TK_CHAR_CONST:
-                    tk_type = next.tk_type;
-                    break;
+        if (is_has) {
+            /* Nothing is known to exist: skip the balanced operand */
+            int depth = 0;
+            while (i + 1 < raw->size) {
+                Lexeme *n = raw->entries[++i];
+                if (tokenPunctIs(n, '(')) depth++;
+                else if (tokenPunctIs(n, ')') && --depth == 0) break;
             }
+            Lexeme *lit = lexemeCopy(t);
+            lit->tk_type = TK_I64;
+            lit->i64 = 0;
+            vecPush(pre, lit);
+            continue;
         }
-        if (!tokenPunctIs(&next,'\n') && !tokenPunctIs(&next,'\0')) {
-            vecPush(macro_tokens,lexemeCopy(&next));
-            if (next.tk_type == TK_KEYWORD && next.i64 == KW_DEFINED) {
-                in_defined = 1;
-            } else if (tokenPunctIs(&next,')')) {
-                in_defined = 0;
-            }
-        }
-        if (!lex(l,&next)) break;
+        vecPush(pre, t);
     }
-    /* Turn off the flag */
-    l->flags &= ~CCF_ACCEPT_NEWLINES;
 
-    /* Guard BEFORE touching entries: `#if` with nothing on the line
-     * used to read entries[0] / entries[-1] of an empty vector. A
-     * single-token expression (`#if 1`, `#if FLAG`) is legal. */
+    Vec *expanded = ppExpandList(l, macro_defs, pre);
+    Vec *macro_tokens = lexemeVecNew();
+    for (u64 i = 0; i < expanded->size; ++i) {
+        Lexeme *t = expanded->entries[i];
+        if (t->tk_type == TK_IDENT) {
+            Lexeme *macro = mapGetLen(macro_defs, t->start, t->len);
+            if (macro && (macro->tk_type == TK_I64 || macro->tk_type == TK_F64 ||
+                          macro->tk_type == TK_CHAR_CONST)) {
+                Lexeme *c = lexemeCopy(macro);
+                if (c->tk_type == TK_F64) tk_type = TK_F64;
+                vecPush(macro_tokens, c);
+            } else {
+                /* Flag macros count as 1; anything unknown is 0 */
+                Lexeme *lit = lexemeCopy(t);
+                lit->tk_type = TK_I64;
+                lit->i64 = macro != NULL;
+                vecPush(macro_tokens, lit);
+            }
+            continue;
+        }
+        if (t->tk_type == TK_F64) tk_type = TK_F64;
+        vecPush(macro_tokens, t);
+    }
+
     if (macro_tokens->size == 0) {
         lexRaise(l, "a #if must evaluate some expression");
-        return 0;
     }
 
-    start = macro_tokens->entries[0];
-    end = macro_tokens->entries[macro_tokens->size-1];
     cctrlInitMacroProcessor(macro_proccessor);
     /* Hand the parser a ring padded out with sentinels: parsePrimary
      * rewinds one slot to inspect the token preceding an expression
      * (and error paths rewind further), so every slot the ring can
-     * reach must hold a valid lexeme. The +1 also guarantees capacity
-     * exceeds size - with capacity == size the rewind lands on the
-     * expression's own last token. */
+     * reach must hold a valid lexeme. */
     u64 ring_cap = roundUpToNextPowerOf2(macro_tokens->size + 1);
     Lexeme **ring = (Lexeme **)malloc(ring_cap * sizeof(Lexeme *));
     for (u64 i = 0; i < ring_cap; ++i) {
@@ -1874,136 +2425,112 @@ int lexPreProcIf(Map *macro_defs, Lexer *l) {
 
     Ast *ast = parseExpr(macro_proccessor,16);
     free(ring);
-    expanded = lexemeNew(start->start,end->len-start->len);
-    expanded->tk_type = tk_type;
-
-    if (tk_type == TK_STR) {
-        should_collect = 1;
-    } else if (tk_type == TK_F64) {
-        expanded->f64 = (s64)evalFloatExpr(ast);
-        if (expanded->f64 != 0) {
-            should_collect = 1;
-        }
-        expanded->line = start->line;
-    } else {
-        expanded->i64 = evalIntConstExpr(ast);
-        if (expanded->i64 != 0) {
-            should_collect = 1;
-        }
-        expanded->line = start->line;
-    }
     vecRelease(macro_tokens);
 
-    return should_collect;
+    if (!ast) return 0;
+    if (tk_type == TK_F64) return evalFloatExpr(ast) != 0;
+    return evalIntConstExpr(ast) != 0;
 }
 
-/* Decide if we should collect tokens or not */
-int lexPreProcBoolean(Lexer *l, Map *macro_defs, Lexeme *le) {
-    Lexeme next,*macro;
+/* `#ifdef X` / `#ifndef X`: is X defined. */
+static int ppIsDefinedNext(Map *macro_defs, Lexer *l) {
+    Vec *line = ppReadLine(l);
+    if (line->size == 0) lexRaise(l, "Expected a name after #ifdef/#ifndef");
+    Lexeme *name = line->entries[0];
+    return mapGetLen(macro_defs, name->start, name->len) != NULL;
+}
 
-    /* The skip loops feed every token from a dead `#if` region through
-     * here. `i64` only holds a keyword id for TK_KEYWORD tokens - for
-     * identifiers it's whatever was left in the union, which can
-     * collide with a KW_PP_* value and re-trigger directive parsing on
-     * arbitrary skipped text. */
-    if (le->tk_type != TK_KEYWORD) return 0;
+static int ppIsOpeningConditional(s64 kw) {
+    return kw == KW_PP_IF || kw == KW_PP_IF_DEF || kw == KW_PP_IF_NDEF ||
+           kw == KW_PP_IF_JIT || kw == KW_PP_IF_AOT;
+}
 
-    switch (le->i64) {
-        case KW_PP_IF: {
-            int ok = lexPreProcIf(macro_defs,l);
-            if (ok) {
-                l->collecting = 1;
-                l->skip_else = 1;
+/* Skip source until the branch of the innermost conditional that should
+ * be compiled, or its #endif. Nested conditionals are skipped whole. */
+static void ppSkipBranch(Map *macro_defs, Lexer *l, int start_line) {
+    int depth = 0;
+    int saved = l->flags;
+    Lexeme le;
+    l->flags |= CCF_PERMISSIVE;
+
+    for (;;) {
+        memset(&le, 0, sizeof(le));
+        if (!lex(l, &le)) {
+            l->flags = saved;
+            l->lineno = start_line;
+            lexRaise(l, "Unterminated #if");
+        }
+        if (le.tk_type != TK_KEYWORD) continue;
+
+        switch (le.i64) {
+            case KW_PP_DEFINE: case KW_PP_UNDEF: case KW_PP_ERROR:
+            case KW_PP_WARNING: case KW_PP_INCLUDE: case KW_PP_LINK:
+            case KW_PP_PRAGMA: case KW_PP_LINE:
+                /* Dead directive: its line means nothing */
+                while (*l->ptr != '\0' && *l->ptr != '\n') {
+                    if (*l->ptr == '\\' && l->ptr[1] == '\n') {
+                        l->ptr++;
+                        l->lineno++;
+                    }
+                    l->ptr++;
+                }
+                continue;
+        }
+
+        if (ppIsOpeningConditional(le.i64)) {
+            depth++;
+            continue;
+        }
+        if (le.i64 == KW_PP_ENDIF) {
+            if (depth == 0) {
+                int ok = 0;
+                vecPop(l->pp_cond, &ok);
+                l->flags = saved;
+                return;
+            }
+            depth--;
+            continue;
+        }
+        if (depth > 0) continue;
+
+        s64 *top = (s64 *)&l->pp_cond->entries[l->pp_cond->size - 1];
+        if (le.i64 == KW_PP_ELSE) {
+            if (*top & PP_COND_ELSE) {
+                l->flags = saved;
+                lexRaise(l, "#else after #else");
+            }
+            *top |= PP_COND_ELSE;
+            if (!(*top & PP_COND_TAKEN)) {
+                *top |= PP_COND_TAKEN;
+                l->flags = saved;
+                return;
+            }
+        } else if (le.i64 == KW_PP_ELIF || le.i64 == KW_PP_ELIF_DEF ||
+                   le.i64 == KW_PP_ELIF_NDEF) {
+            if (*top & PP_COND_TAKEN) continue;
+            l->flags = saved;
+            int ok;
+            if (le.i64 == KW_PP_ELIF) {
+                ok = ppEvalIf(macro_defs, l);
             } else {
-                l->collecting = 0;
-                l->skip_else = 0;
+                ok = ppIsDefinedNext(macro_defs, l);
+                if (le.i64 == KW_PP_ELIF_NDEF) ok = !ok;
             }
-            return ok;
-        }
-
-        case KW_PP_IF_DEF: {
-            lex(l,&next);
-            if ((macro = mapGetLen(macro_defs,next.start,next.len)) != NULL) {
-                l->collecting = 1;
-                l->skip_else = 1;
-                return 1;
-            }
-
-            l->collecting = 0;
-            l->skip_else = 0;
-            return 0;
-        }
-
-        case KW_PP_IF_JIT:
-        case KW_PP_IF_AOT: {
-            /* `#ifdef` with an implicit identifier: main() defines
-             * exactly one of __HCC_JIT__ / __HCC_AOT__, so each form
-             * is the other's negation and both compose with
-             * #else / #endif through the shared skip machinery. */
-            char *flag = le->i64 == KW_PP_IF_JIT ? "__HCC_JIT__"
-                                                 : "__HCC_AOT__";
-            if (mapGetLen(macro_defs,flag,(s64)strlen(flag)) != NULL) {
-                l->collecting = 1;
-                l->skip_else = 1;
-                return 1;
-            }
-
-            l->collecting = 0;
-            l->skip_else = 0;
-            return 0;
-        }
-
-        case KW_PP_IF_NDEF: {
-            lex(l,&next);
-            if ((macro = mapGetLen(macro_defs,next.start,next.len)) == NULL) {
-                l->collecting = 0;
-                l->skip_else = 1;
-                return 1;
-            }
-            l->collecting = 1;
-            l->skip_else = 0;
-            return 0;
-        }
-
-        case KW_PP_ELIF: {
-            if (l->skip_else) return 0;
-            int ok = lexPreProcIf(macro_defs,l);
             if (ok) {
-                l->skip_else = 1;
-            } else {
-                l->skip_else = 0;
+                /* entries may have moved */
+                top = (s64 *)&l->pp_cond->entries[l->pp_cond->size - 1];
+                *top |= PP_COND_TAKEN;
+                return;
             }
-            return ok;
+            l->flags |= CCF_PERMISSIVE;
         }
-
-        case KW_PP_ELIF_DEF: {
-            if (l->skip_else) return 0;
-            lex(l,&next);
-            if ((macro = mapGetLen(macro_defs,next.start,next.len)) != NULL) {
-                l->collecting = 1;
-                l->skip_else = 1;
-                return 1;
-            }
-            l->collecting = 0;
-            l->skip_else = 0;
-            return 0;
-        }
-
-
-        case KW_PP_ELSE: {
-            if (l->skip_else) return 0;
-            l->collecting = 1;
-            return 1;
-        }
-
-        case KW_PP_ENDIF:
-            l->skip_else = 0;
-            l->collecting = 1;
-            return 1;
-
-        default:
-            return 0;
     }
+}
+
+/* Open a conditional whose condition is `cond`. */
+static void ppOpen(Map *macro_defs, Lexer *l, int cond, int line) {
+    vecPushInt(l->pp_cond, cond ? PP_COND_TAKEN : 0);
+    if (!cond) ppSkipBranch(macro_defs, l, line);
 }
 
 void lexSetAsmFlags(Lexer *l) {
@@ -2014,107 +2541,155 @@ void lexUnSetAsmFlags(Lexer *l) {
     l->flags &= ~(CCF_MULTI_COLON|CCF_ACCEPT_WHITESPACE|CCF_ACCEPT_NEWLINES|CCF_ASM_BLOCK);
 }
 
-Lexeme *lexToken(Map *macro_defs, Lexer *l) {
-    Lexeme le,next,*copy;
+static void ppMessage(Lexer *l, int is_error) {
+    Vec *line = ppReadLine(l);
+    AoStr *msg = aoStrNew();
+    for (u64 i = 0; i < line->size; ++i) {
+        Lexeme *t = line->entries[i];
+        if (i) aoStrCatLen(msg, " ", 1);
+        if (t->tk_type == TK_STR) aoStrCatLen(msg, t->start, t->len);
+        else ppTokText(msg, t);
+    }
+    if (is_error) lexRaise(l, "#error %s", msg->data);
+    fprintf(stderr, "\033[0;33mwarning: \033[0m#warning %s\n", msg->data);
+    aoStrRelease(msg);
+}
 
+Lexeme *lexToken(Map *macro_defs, Lexer *l) {
     macro_proccessor->macro_defs = macro_defs;
+    ppEnsureState(l);
 
     while (1) {
-        if (!lex(l,&le)) {
+        Lexeme *t = ppRaw(l);
+        if (!t) {
+            if (l->pp_cond->size) {
+                lexRaise(l, "Unterminated #if at end of input");
+            }
             return NULL;
         }
 
-        if (l->flags & (CCF_ASM_BLOCK) && tokenPunctIs(&le, '}')) {
-            copy = lexemeCopy(&le);
+        if (l->flags & (CCF_ASM_BLOCK) && tokenPunctIs(t, '}')) {
             /* turn off assembly lexing */
             lexUnSetAsmFlags(l);
-            return copy;
+            return t;
         }
 
-        if (le.tk_type == TK_KEYWORD) {
-            switch (le.i64) {
+        if (t->tk_type == TK_KEYWORD) {
+            int line = t->line;
+            switch (t->i64) {
                 case KW_ASM:
                     lexSetAsmFlags(l);
-                    copy = lexemeCopy(&le);
-                    return copy;
+                    return t;
 
-                case KW_PP_INCLUDE: {
+                case KW_PP_INCLUDE:
                     lexInclude(l);
                     continue;
-                }
-                case KW_PP_LINK: {
+
+                case KW_PP_LINK:
                     lexLink(l);
                     continue;
-                }
-                case KW_PP_DEFINE: {
-                    copy = lexDefine(macro_defs,l);
+
+                case KW_PP_DEFINE:
+                    lexDefine(macro_defs,l);
                     continue;
-                }
-                case KW_PP_UNDEF: {
+
+                case KW_PP_UNDEF:
                     lexUndef(macro_defs, l);
+                    continue;
+
+                case KW_PP_PRAGMA:
+                case KW_PP_LINE:
+                    vecRelease(ppReadLine(l));
+                    continue;
+
+                case KW_PP_WARNING:
+                    ppMessage(l, 0);
+                    continue;
+
+                case KW_PP_ERROR:
+                    ppMessage(l, 1);
+                    continue;
+
+                case KW_PP_IF:
+                    ppOpen(macro_defs, l, ppEvalIf(macro_defs, l), line);
+                    continue;
+
+                case KW_PP_IF_DEF:
+                    ppOpen(macro_defs, l, ppIsDefinedNext(macro_defs, l), line);
+                    continue;
+
+                case KW_PP_IF_NDEF:
+                    ppOpen(macro_defs, l, !ppIsDefinedNext(macro_defs, l), line);
+                    continue;
+
+                case KW_PP_IF_JIT:
+                case KW_PP_IF_AOT: {
+                    /* `#ifdef` with an implicit identifier: main() defines
+                     * exactly one of __HCC_JIT__ / __HCC_AOT__. */
+                    char *flag = t->i64 == KW_PP_IF_JIT ? "__HCC_JIT__"
+                                                        : "__HCC_AOT__";
+                    int cond = mapGetLen(macro_defs,flag,(s64)strlen(flag)) != NULL;
+                    ppOpen(macro_defs, l, cond, line);
                     continue;
                 }
 
                 case KW_PP_ELIF_DEF:
+                case KW_PP_ELIF_NDEF:
                 case KW_PP_ELIF:
                 case KW_PP_ELSE: {
-                    if (l->skip_else) {
-                        while (lex(l,&le)) {
-                            if (le.tk_type == TK_KEYWORD && le.i64 == KW_PP_ENDIF) {
-                                break;
-                            }
-                        }
-                        l->skip_else = 0;
-                    } else {
-                        int line = le.line;
-                        while ((lexPreProcBoolean(l,macro_defs,&le)) != 1) {
-                            int ok = lex(l,&le);
-                            if (!ok) {
-                                l->lineno = line;
-                                lexRaise(l, "Unterminated #if");
-                            }
-                        }
+                    /* We were compiling the branch that was taken: skip
+                     * every remaining branch. */
+                    if (l->pp_cond->size == 0) {
+                        lexRaise(l, "#else/#elif without #if");
                     }
+                    if (t->i64 == KW_PP_ELSE) {
+                        s64 *top = (s64 *)&l->pp_cond->entries[l->pp_cond->size - 1];
+                        *top |= PP_COND_ELSE;
+                    }
+                    ppSkipBranch(macro_defs, l, line);
                     continue;
                 }
 
-                case KW_PP_IF_DEF:
-                case KW_PP_IF_NDEF:
-                case KW_PP_IF_JIT:
-                case KW_PP_IF_AOT:
-                case KW_PP_IF: {
-                    int line = le.line;
-                    while ((lexPreProcBoolean(l,macro_defs,&le)) != 1) {
-                        int ok = lex(l,&le);
-                        if (!ok) {
-                            l->lineno = line;
-                            lexRaise(l, "Unterminated #if");
-                        }
+                case KW_PP_ENDIF: {
+                    int ok = 0;
+                    if (l->pp_cond->size == 0) {
+                        lexRaise(l, "#endif without #if");
                     }
+                    vecPop(l->pp_cond, &ok);
                     continue;
                 }
-                case KW_PP_ENDIF:
-                    l->skip_else = 0;
-                    continue;
-
-                case KW_PP_ERROR:
-                    lex(l,&next);
-                    lexRaise(l, "%.*s", next.len, next.start);
-                    break;
 
                 default:
-                    copy = lexemeCopy(&le);
-                    return copy;
+                    return t;
             }
         }
-        
-        if (le.tk_type == TK_IDENT) {
-            copy = lexemeCopy(&le);
-            return copy;
-        }
 
-        copy = lexemeCopy(&le);
-        return copy;
+        if (t->tk_type == TK_IDENT) {
+            if (t->len == 8 && !memcmp(t->start, "__LINE__", 8)) {
+                t->tk_type = TK_I64;
+                t->i64 = t->line;
+                t->ishex = 0;
+                return t;
+            }
+            if (t->len == 8 && !memcmp(t->start, "__FILE__", 8)) {
+                char *name = l->cur_file && l->cur_file->filename
+                             ? l->cur_file->filename->data : "<input>";
+                t->tk_type = TK_STR;
+                t->start = name;
+                t->len = (int)strlen(name);
+                t->i64 = t->len;
+                return t;
+            }
+            PPMacro *m = ppLookup(macro_defs, t);
+            if (m) {
+                if (ppIsActive(l, m)) {
+                    t->pp_flags |= PP_NOEXPAND;
+                } else if (ppTryExpand(l, macro_defs, m, t)) {
+                    continue;
+                }
+            }
+        }
+        return t;
     }
     return NULL;
 }
