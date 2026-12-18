@@ -1353,6 +1353,9 @@ int parseValidPostControlFlowToken(Lexeme *tok) {
     if (tok == NULL) return 0; /* EOF - caller raises */
     if (tok->tk_type == TK_IDENT) return 1;
     if (tok->tk_type == TK_STR) return 1;
+    /* Any expression statement: `if (p) (*free_fn)(p);`, `if (x) 0;` */
+    if (tok->tk_type == TK_I64 || tok->tk_type == TK_F64 ||
+        tok->tk_type == TK_CHAR_CONST) return 1;
     if (tok->tk_type == TK_PUNCT) {
         switch (tok->i64) {
             case TK_MINUS_MINUS:
@@ -1360,11 +1363,19 @@ int parseValidPostControlFlowToken(Lexeme *tok) {
             case '{':
             case ';':
             case '*':
+            case '(':
+            case '!':
+            case '~':
+            case '-':
+            case '+':
+            case '&':
                 return 1;
         }
     }
     if (tok->tk_type == TK_KEYWORD) {
         switch (tok->i64) {
+            case KW_SIZEOF:
+            case KW_ALIGNOF:
             case KW_DO:
             case KW_FOR:
             case KW_GOTO:
@@ -3530,10 +3541,13 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                             name->len, name->start);
                     }
                     type = parseArrayDimensions(cc, type);
-extern_data:
-                    cctrlTokenExpect(cc,';');
+extern_data: ;
+                    /* Made before the `;` is read: a node belongs to the
+                     * file of the last token read, and after a header's
+                     * final `;` that is the includer's next one */
                     Ast *gvar = astGVar(type, name->start, name->len, 0);
                     Ast *decl = astDecl(gvar, NULL);
+                    cctrlTokenExpect(cc,';');
                     decl->flags |= AST_FLAG_EXTERN;
                     gvar->flags |= AST_FLAG_EXTERN;
                     if (cc->extern_globals) {

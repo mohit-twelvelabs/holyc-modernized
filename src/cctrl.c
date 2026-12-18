@@ -584,6 +584,15 @@ void cctrLoadNextTokens(Cctrl *cc, s64 token_count) {
     for (s64 i = 0; i < token_count; ++i) {
         Lexeme *token = lexToken(cc->macro_defs,cc->lexer_);
         if (!token) break;
+        /* The lexer is still in the token's file; by the time the
+         * parser takes it, up to a buffer's worth later, it may not be */
+        token->file_id = 0;
+        if (cc->lexer_ && cc->lexer_->cur_file) {
+            LexFile *f = cc->lexer_->cur_file;
+            if (f->file_id == 0)
+                f->file_id = cctrlRegisterFile(cc, f->filename);
+            token->file_id = f->file_id;
+        }
         tokenRingBufferPush(cc->token_buffer, token);
     }
 }
@@ -725,7 +734,9 @@ Lexeme *cctrlTokenGet(Cctrl *cc) {
         }
         /* Register the lexer's current file lazily; the id rides on
          * every astNew until the lexer crosses a file boundary. */
-        if (cc->lexer_ && cc->lexer_->cur_file) {
+        if (cc->lexer_ && token->file_id) {
+            ast_file_hint = token->file_id;
+        } else if (cc->lexer_ && cc->lexer_->cur_file) {
             LexFile *f = cc->lexer_->cur_file;
             if (f->file_id == 0)
                 f->file_id = cctrlRegisterFile(cc, f->filename);

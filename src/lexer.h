@@ -208,6 +208,9 @@ typedef struct Lexeme {
     int pp_flags;
     /* Integer literal suffix: LEX_NUM_UNSIGNED (`u`), LEX_NUM_LONG (`l`) */
     int num_suffix;
+    /* The registered file it was read in (cc->file_map), 0 if unknown;
+     * a macro's expansion belongs to the file that used the macro */
+    unsigned int file_id;
     union {
         s64 i64;
         double f64;
@@ -281,6 +284,10 @@ typedef struct Lexer {
      * `#define X_IMPLEMENTATION` before its header survives */
     struct Vec *pp_log;
     char *pp_log_file;
+    /* Beside each pp_log entry: the line it is on, and for an #include
+     * the file it opened (AoStr *, empty otherwise) */
+    struct Vec *pp_log_lines;
+    struct Vec *pp_log_paths;
 } Lexer;
 
 void lexemeMemoryInit(void);

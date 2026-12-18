@@ -80,6 +80,8 @@ int compileToAst(Cctrl *cc, CliArgs *args, int lexer_flags) {
     if (args->baptize) {
         l->pp_log = vecNew(&vec_aostr_type);
         l->pp_log_file = args->infile;
+        l->pp_log_lines = vecNew(&vec_long_type);
+        l->pp_log_paths = vecNew(&vec_aostr_type);
     }
     /* library files */
     /* the structure is a so this will get popped first */

@@ -120,6 +120,15 @@ static int bapIsReserved(const char *name) {
 /* A C name as HolyC can write it: a reserved word gets a trailing `_` */
 static Set *bap_header_names;
 static u32 bap_main_id;
+/* Headers converted as though written in the C file, see bapAbsorb */
+static Set *bap_absorbed;
+
+/* Whether what file `id` declares is printed by Baptize: the C file's
+ * own, and the headers it absorbed */
+static int bapOwnId(u32 id) {
+    if (id == bap_main_id) return 1;
+    return bap_absorbed && id && setHas(bap_absorbed, (void *)(u64)id);
+}
 
 /* A HolyC word used as a C name gets a `_`. So that no two names meet,
  * a name that is such a word plus underscores gets one more: `reg` is
@@ -135,7 +144,7 @@ static void bapHeaderNames(Cctrl *cc, u32 main_id) {
     mapIterInit(cc->global_env, &gi);
     while (mapIterNext(&gi)) {
         Ast *a = gi.node->value;
-        if (a && a->file_id && a->file_id != main_id) {
+        if (a && a->file_id && !bapOwnId(a->file_id)) {
             setAdd(bap_header_names, strndup(gi.node->key, gi.node->key_len));
         }
     }
@@ -170,7 +179,7 @@ static const char *bapIdGlobal(const char *name) {
 }
 
 static const char *bapIdField(AstType *cls, const char *name) {
-    if (cls && cls->file_id && cls->file_id != bap_main_id) return name;
+    if (cls && cls->file_id && !bapOwnId(cls->file_id)) return name;
     return bapId(name);
 }
 static AoStr *bapTypeName(Bap *b, AstType *t);
@@ -242,7 +251,7 @@ static AoStr *bapTypeStr(Bap *b, AstType *t);
 static void bapDefine(Bap *b, AstType *t) {
     while (t && (t->kind == AST_TYPE_ARRAY)) t = t->ptr;
     if (!bapIsAggregate(t) || !t->fields) return;
-    if (t->file_id != b->file_id) return; /* from a header */
+    if (!bapOwnId(t->file_id)) return; /* from a header */
     if (setHas(b->defined, bapKey(b, t))) return;
     setAdd(b->defined, bapKey(b, t));
     AoStr *name = bapTypeName(b, t);
@@ -333,7 +342,7 @@ static AoStr *bapTypeName(Bap *b, AstType *t) {
         name = aoStrPrintf("Anon%d", ++b->anon);
     }
     /* C keeps tags apart from ordinary names; HolyC does not */
-    while (t->file_id == b->file_id &&
+    while (bapOwnId(t->file_id) &&
            (bapNameTaken(b, name->data) || bapIsReserved(name->data))) {
         name = aoStrPrintf("%s_t", name->data);
     }
@@ -396,7 +405,7 @@ static AoStr *bapDecl(Bap *b, AstType *t, const char *inner) {
         case AST_TYPE_CLASS:
         case AST_TYPE_UNION: {
             AoStr *name = bapTypeName(b, t);
-            if (t->file_id == b->file_id &&
+            if (bapOwnId(t->file_id) &&
                 !setHas(b->defined, bapKey(b, t)) &&
                 !setHas(b->declared, bapKey(b, t))) {
                 setAdd(b->declared, bapKey(b, t));
@@ -1574,10 +1583,17 @@ static void bapStmt(Bap *b, AoStr *out, Ast *ast, int indent) {
                                (long long)ast->case_begin,
                                (long long)ast->case_end);
             }
+            u64 before = out->len;
             if (ast->case_asts) {
                 listForEach(ast->case_asts) {
                     bapCaseStmt(b, out, it->value, indent);
                 }
+            }
+            /* `default: ;` at the end of a switch: a label needs a
+             * statement after it */
+            if (out->len == before) {
+                bapIndent(out, indent);
+                aoStrCatPrintf(out, ";\n");
             }
             return;
         case AST_STRING:
@@ -1661,6 +1677,97 @@ static char *bapDefinedName(AoStr *line) {
     return p > n ? strndup(n, p - n) : NULL;
 }
 
+/* The name an `#undef` line undefines, or NULL */
+static char *bapUndefinedName(AoStr *line) {
+    int len;
+    char *w = bapDirective(line, &len);
+    if (len != 5 || strncmp(w, "undef", 5)) return NULL;
+    char *p = w + len;
+    while (*p == ' ' || *p == '\t') p++;
+    char *n = p;
+    while (isalnum((unsigned char)*p) || *p == '_') p++;
+    return p > n ? strndup(n, p - n) : NULL;
+}
+
+/* A header's macro the C file #undefs after its last #include, as
+ * zlib's gzread.c does `gzgetc` to define the function: the HolyC
+ * names it too, so it is undefined there as well. (The C file's code
+ * was expanded before; HolyC only sees the names.) */
+static void bapLateUndefs(AoStr *out, Vec *log, s64 last) {
+    Set *done = setNew(8, &set_cstring_type);
+    for (u64 i = (u64)(last + 1); i < log->size; ++i) {
+        char *name = bapUndefinedName(log->entries[i]);
+        if (!name || bapIsReserved(name) || setHas(done, name)) continue;
+        setAdd(done, name);
+        aoStrCatPrintf(out, "#undef %s\n", name);
+    }
+}
+
+static u32 bapFileId(Cctrl *cc, const char *infile);
+
+/* The file id an #include in the log opened, 0 if none */
+static u32 bapLogFileId(Cctrl *cc, u64 i) {
+    Lexer *l = cc->lexer_;
+    if (!l || !l->pp_log_paths || i >= l->pp_log_paths->size) return 0;
+    AoStr *path = l->pp_log_paths->entries[i];
+    return path->len ? bapFileId(cc, path->data) : 0;
+}
+
+static int bapLogAbsorbed(Cctrl *cc, u64 i) {
+    if (!bap_absorbed) return 0;
+    u32 id = bapLogFileId(cc, i);
+    return id && setHas(bap_absorbed, (void *)(u64)id);
+}
+
+/* A "header" #included after the C file has defined something is part
+ * of that file's code: zlib's crc32.c includes its tables after the
+ * typedef they are written in, inflate.c its fixed tables inside a
+ * function. Such a header cannot stay C at the top of the HolyC, where
+ * that typedef does not exist (Baptize prints the types it stands for),
+ * so what it defines is converted with the file's own code and its
+ * #include goes. Only a header that #includes nothing itself: what that
+ * would bring in is not in the log. */
+static void bapAbsorb(Cctrl *cc, u32 main_id) {
+    bap_absorbed = NULL;
+    Lexer *l = cc->lexer_;
+    if (!l || !l->pp_log || !l->pp_log_lines || !l->pp_log_paths) return;
+    s64 first = -1; /* the line of the file's first definition */
+    listForEach(cc->ast_list) {
+        Ast *a = it->value;
+        if (a->file_id != main_id) continue;
+        if (a->kind != AST_FUNC && a->kind != AST_DECL) continue;
+        if (first < 0 || a->line < first) first = a->line;
+    }
+    if (first < 0) return;
+    for (u64 i = 0; i < l->pp_log->size && i < l->pp_log_lines->size; ++i) {
+        AoStr *text = l->pp_log->entries[i];
+        if (!bapIsInclude(text) || !strchr(text->data, '"')) continue;
+        if ((s64)(long)l->pp_log_lines->entries[i] <= first) continue;
+        u32 id = bapLogFileId(cc, i);
+        if (!id || id == main_id) continue;
+        AoStr *path = l->pp_log_paths->entries[i];
+        s64 len = 0;
+        char *src = lexReadfile(path->data, &len);
+        if (!src) continue;
+        /* a line `#include ...` (`# include` too) */
+        int includes = 0;
+        for (char *p = src; *p && !includes; ) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '#') {
+                p++;
+                while (*p == ' ' || *p == '\t') p++;
+                if (!strncmp(p, "include", 7)) includes = 1;
+            }
+            while (*p && *p != '\n') p++;
+            if (*p) p++;
+        }
+        free(src);
+        if (includes) continue;
+        if (!bap_absorbed) bap_absorbed = setNew(8, &set_uint_type);
+        setAdd(bap_absorbed, (void *)(u64)id);
+    }
+}
+
 /* The #include, #define and #undef lines the C file executed, up to
  * its last #include: the defines can steer the headers
  * (`#define X_IMPLEMENTATION`), the code itself is already expanded.
@@ -1674,7 +1781,7 @@ static AoStr *bapIncludes(Cctrl *cc, const char *outfile) {
     s64 last = -1;
     int directives = 0;
     for (u64 i = 0; i < log->size; ++i) {
-        if (bapIsInclude(log->entries[i])) last = (s64)i;
+        if (bapIsInclude(log->entries[i]) && !bapLogAbsorbed(cc, i)) last = (s64)i;
     }
     for (s64 i = 0; i <= last; ++i) {
         if (!bapIsInclude(log->entries[i])) directives = 1;
@@ -1689,6 +1796,7 @@ static AoStr *bapIncludes(Cctrl *cc, const char *outfile) {
                         "its HolyC */\n", cc->lexer_->pp_log_file);
             for (s64 i = 0; i <= last; ++i) {
                 AoStr *line = log->entries[i];
+                if (bapLogAbsorbed(cc, i)) continue;
                 fprintf(fp, "%s\n", line->data);
             }
             fclose(fp);
@@ -1703,13 +1811,16 @@ static AoStr *bapIncludes(Cctrl *cc, const char *outfile) {
                 setAdd(undone, name);
                 aoStrCatPrintf(out, "#undef %s\n", name);
             }
+            bapLateUndefs(out, log, last);
             return out;
         }
     }
     for (s64 i = 0; i <= last; ++i) {
         AoStr *line = log->entries[i];
+        if (bapLogAbsorbed(cc, i)) continue;
         aoStrCatPrintf(out, "%s\n", line->data);
     }
+    bapLateUndefs(out, log, last);
     return out;
 }
 
@@ -1763,12 +1874,27 @@ static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only, List *statics) {
     return out;
 }
 
+/* Whether the C file (or a header it absorbed) defines global `name`,
+ * not only declares it `extern` */
+static int bapDefinesLater(Cctrl *cc, const char *name) {
+    listForEach(cc->ast_list) {
+        Ast *a = it->value;
+        if (a->kind != AST_DECL || !bapOwnId(a->file_id)) continue;
+        if (a->flags & AST_FLAG_EXTERN) continue;
+        Ast *v = a->declvar;
+        if (v->kind == AST_GVAR && !strcmp(v->gname->data, name)) return 1;
+    }
+    return 0;
+}
+
 AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
     Bap b;
     memset(&b, 0, sizeof(b));
     b.cc = cc;
     b.infile = infile;
     b.file_id = bapFileId(cc, infile);
+    bap_main_id = b.file_id;
+    bapAbsorb(cc, b.file_id);
     bapHeaderNames(cc, b.file_id);
     b.fwd = aoStrNew();
     b.defs = aoStrNew();
@@ -1786,7 +1912,7 @@ AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
     Map *late_init = mapNew(16, &map_cstring_opaque_type);
     listForEach(cc->initalisers) {
         Ast *a = it->value;
-        if (a->file_id != b.file_id) continue;
+        if (!bapOwnId(a->file_id)) continue;
         if (a->kind == AST_BINOP && a->binop == AST_BIN_OP_ASSIGN &&
             a->left->kind == AST_GVAR) {
             mapAdd(late_init, a->left->gname->data, a->right);
@@ -1810,7 +1936,7 @@ AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
 
     listForEach(cc->ast_list) {
         Ast *ast = it->value;
-        if (ast->file_id != b.file_id) continue;
+        if (!bapOwnId(ast->file_id)) continue;
         if (ast->kind == AST_FUNC) {
             if (setHas(seen, ast->fname->data)) continue;
             setAdd(seen, ast->fname->data);
@@ -1828,6 +1954,14 @@ AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
                        : v->kind == AST_LVAR ? v->lname->data : NULL;
             if (!name || setHas(seen, name)) continue;
             if (mapGet(b.literals, name)) continue;
+            if (ast->flags & AST_FLAG_EXTERN) {
+                /* Only a declaration: the definition is elsewhere, or
+                 * later in this file, which then prints it */
+                if (bapDefinesLater(cc, name)) continue;
+                setAdd(seen, name);
+                aoStrCatPrintf(body, "extern %s;\n\n", bapDeclStmt(&b, ast)->data);
+                continue;
+            }
             setAdd(seen, name);
             aoStrCatPrintf(body, "%s;\n\n", bapDeclStmt(&b, ast)->data);
         }
@@ -1842,7 +1976,7 @@ AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
         mapIterInit(tag_maps[m], &mi);
         while (mapIterNext(&mi)) {
             AstType *t = mi.node->value;
-            if (t && t->file_id == b.file_id) bapDefine(&b, t);
+            if (t && bapOwnId(t->file_id)) bapDefine(&b, t);
         }
     }
 

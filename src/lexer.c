@@ -193,6 +193,8 @@ static LexerType lexer_types[] = {
     {"struct",  KW_CLASS},
     {"typedef", KW_TYPEDEF},
     {"enum",    KW_ENUM},
+    {"_Alignof",       KW_ALIGNOF},
+    {"__alignof__",    KW_ALIGNOF},
     {"_Static_assert", KW_STATIC_ASSERT},
     {"static_assert",  KW_STATIC_ASSERT},
     {"__inline",   KW_INLINE},
@@ -353,6 +355,8 @@ void lexInit(Lexer *l, char *source, int flags) {
     l->cc = NULL;
     l->pp_log = NULL;
     l->pp_log_file = NULL;
+    l->pp_log_lines = NULL;
+    l->pp_log_paths = NULL;
     if (macro_proccessor == NULL) {
         macro_proccessor = ccMacroProcessor(NULL);
     }
@@ -891,7 +895,9 @@ static int countNumberLen(Lexer *l, char *ptr, int *isfloat, int *ishex,
             break;
         /* Anything else is invalid */
         default:
-            if (*ptr == 'f') {
+            /* `f32`/`f64` end a float; in hex they are digits:
+             * 0x9f64e2a1 */
+            if (*ptr == 'f' && !*ishex) {
                 if (*(ptr+1) != '\0' && *(ptr+1) == '3' && 
                    *(ptr+2) != '\0' && *(ptr+2) == '2') {
                     ptr += 2;
@@ -1826,6 +1832,13 @@ void lexInclude(Lexer *l) {
     }
 
 push:
+    /* The file an #include of the logged file opened, see pp_log_paths */
+    if (l->pp_log_paths && l->pp_log_paths->size && l->cur_file &&
+        !strcmp(l->cur_file->filename->data, l->pp_log_file))
+    {
+        AoStr *last = l->pp_log_paths->entries[l->pp_log_paths->size - 1];
+        if (last->len == 0) aoStrCatLen(last, include_path->data, include_path->len);
+    }
     if (!setHas(l->seen_files,include_path->data)) {
         lexPushFile(l,include_path);
     } else {
@@ -2910,6 +2923,8 @@ static void ppLogLine(Lexer *l) {
         aoStrPutChar(text, *p);
     }
     vecPush(l->pp_log, text);
+    if (l->pp_log_lines) vecPush(l->pp_log_lines, (void *)(long)l->lineno);
+    if (l->pp_log_paths) vecPush(l->pp_log_paths, aoStrNew());
 }
 
 static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {

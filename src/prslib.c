@@ -2499,8 +2499,10 @@ Ast *parseSizeof(Cctrl *cc) {
         type = parseTypeName(cc);
         cctrlTokenExpect(cc,')');
     } else {
+        /* The operand is a unary expression, postfix operators and all:
+         * `sizeof a[0]` is the size of a[0], as -a[0] negates a[0] */
         cctrlTokenRewind(cc);
-        ast = parseUnaryExpr(cc);
+        ast = parseExpr(cc, 4);
         type = ast->type;
     }
 
@@ -2539,7 +2541,7 @@ Ast *parseAlignof(Cctrl *cc) {
         cctrlTokenExpect(cc,')');
     } else {
         cctrlTokenRewind(cc);
-        type = parseUnaryExpr(cc)->type;
+        type = parseExpr(cc, 4)->type;
     }
 
     return astI64Type(astTypeAlign(type));
@@ -2559,7 +2561,7 @@ Ast *parseTypeof(Cctrl *cc) {
         cctrlTokenExpect(cc,')');
     } else {
         cctrlTokenRewind(cc);
-        Ast *ast = parseUnaryExpr(cc);
+        Ast *ast = parseExpr(cc, 4);
         type = ast ? ast->type : NULL;
     }
 
@@ -2574,10 +2576,10 @@ Ast *parseTypeof(Cctrl *cc) {
     return cctrlGetOrSetString(cc, name->data, name->len, name->len + 1);
 }
 
+static Ast *parsePostFixTail(Cctrl *cc, Ast *ast, int with_subscript);
+
 Ast *parsePostFixExpr(Cctrl *cc) {
     Ast *ast;
-    AstType *type;
-    Lexeme *tok,*peek;
 
     /* parse primary rightly or wrongly, amongst other things, either gets a 
      * variable or parses a function call. */
@@ -2594,8 +2596,27 @@ Ast *parsePostFixExpr(Cctrl *cc) {
         return ast;
     }
 
+    return parsePostFixTail(cc, ast, 0);
+}
+
+/* The postfix operators after an operand: calls, `.`, `->`, `++`, `--`,
+ * HolyC's postfix cast and, with_subscript, `[`. After a parenthesised
+ * expression they bind before any prefix operator: `*(*pp)++` is
+ * `*((*pp)++)`, `!(p)->ok` is `!((p)->ok)`. */
+static Ast *parsePostFixTail(Cctrl *cc, Ast *ast, int with_subscript) {
+    Lexeme *tok, *peek;
+    AstType *type;
+
     while (1) {
         tok = cctrlTokenGet(cc);
+
+        if (with_subscript && tokenPunctIs(tok,'[') && ast->type &&
+            (ast->type->kind == AST_TYPE_POINTER ||
+             ast->type->kind == AST_TYPE_ARRAY))
+        {
+            ast = parseSubscriptExpr(cc, ast);
+            continue;
+        }
 
         if ((cc->flags & CCTRL_C_SOURCE) && tokenPunctIs(tok,'(') &&
             ast->kind != AST_CLASS_REF)
@@ -2775,7 +2796,7 @@ Ast *parseUnaryExpr(Cctrl *cc) {
         }
         ast = parseCommaExprIf(cc, 1);
         cctrlTokenExpect(cc,')');
-        return ast;
+        return parsePostFixTail(cc, ast, 1);
     }
 
     if (tok->tk_type == TK_PUNCT) {
