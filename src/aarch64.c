@@ -2119,7 +2119,7 @@ static int a64MirAluImm(A64Ctx *ctx, IrOp op, s64 imm, IrInstr *i,
     int sf = !a64OpIs32Bit(i);
     int as_add = (op == IR_IADD);
     if (a64IsAddImm(imm)) { /* keep */ }
-    else if (imm < 0 && a64IsAddImm(-imm)) { as_add = !as_add; imm = -imm; }
+    else if (imm < 0 && imm != INT64_MIN && a64IsAddImm(-imm)) { as_add = !as_add; imm = -imm; }
     else return 0;
     E3(ctx, as_add ? A64MN_ADD : A64MN_SUB, a64MirGp(sf, out), a64MirGp(sf, src), mir_imm(imm));
     return 1;
@@ -2173,7 +2173,7 @@ static int a64MirAlu3(A64Ctx *ctx, IrOp op, IrInstr *i) {
         s64 imm = i->r2->as._i64;
         int as_add = (op == IR_IADD);
         if (a64IsAddImm(imm)) { /* keep */ }
-        else if (imm < 0 && a64IsAddImm(-imm)) { as_add = !as_add; imm = -imm; }
+        else if (imm < 0 && imm != INT64_MIN && a64IsAddImm(-imm)) { as_add = !as_add; imm = -imm; }
         else return 0;
         E3(ctx, as_add ? A64MN_ADD : A64MN_SUB, a64MirGp(sf, rd), a64MirGp(sf, ra), mir_imm(imm));
         return 1;

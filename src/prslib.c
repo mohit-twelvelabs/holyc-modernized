@@ -2210,6 +2210,22 @@ static AstType *parseTernaryType(Cctrl *cc, Ast **then, Ast **els) {
         return e;
     }
     if (astIsIntType(t) && astIsIntType(e)) {
+        if (cc->flags & CCTRL_C_SOURCE) {
+            /* C: both branches promoted, then brought to their common
+             * type - `c ? -1 : 4000000000U` is 4294967295U */
+            AstType *pt = t->size < 4 ? ast_int_type : t;
+            AstType *pe = e->size < 4 ? ast_int_type : e;
+            AstType *r;
+            if (pt->size == pe->size) r = pt->issigned ? pe : pt;
+            else r = pt->size > pe->size ? pt : pe;
+            if (r != t && (t->size != r->size || t->issigned != r->issigned)) {
+                *then = astCast(*then, r);
+            }
+            if (r != e && (e->size != r->size || e->issigned != r->issigned)) {
+                *els = astCast(*els, r);
+            }
+            return r;
+        }
         if (t->size == e->size) return t->issigned ? e : t;
         return t->size > e->size ? t : e;
     }
@@ -2877,10 +2893,9 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                 break;
             }
             case AST_UN_OP_DEREF:
-                if ((cc->flags & CCTRL_C_SOURCE) &&
-                    operand->type->kind == AST_TYPE_FUNC) {
-                    /* C: `*fp` is the function fp points at, which
-                     * decays straight back to fp */
+                if (operand->type->kind == AST_TYPE_FUNC) {
+                    /* `*fp` is the function fp points at, which decays
+                     * straight back to fp (C, and HolyC's `(*fp)(v)`) */
                     return operand;
                 }
                 type = operand->type->ptr;

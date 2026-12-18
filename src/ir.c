@@ -1237,7 +1237,11 @@ static IrValue *irLowerCast(IrCtx *ctx,
          * an `I8` of -95 stayed -95 as a `U8`, not 161. */
         int resign = to_size == from_size &&
                      from_type->issigned != to_type->issigned;
-        if (to_size < 8 && (narrowing || resign)) {
+        /* Wider but unsigned, `(unsigned)(signed char)-1`: the value is
+         * taken modulo 2^32, not kept sign-extended to 64 bits */
+        int widen_unsigned = to_size > from_size && from_type->issigned &&
+                             !to_type->issigned;
+        if (to_size < 8 && (narrowing || resign || widen_unsigned)) {
             /* An UNSIGNED destination is masked rather than truncated,
              * and the result keeps the wider type: the IR has no
              * unsigned integer types, so a truncated value cannot tell

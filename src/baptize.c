@@ -814,6 +814,15 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             }
             {
                 AoStr *x = bapExpr(b, ast->operand);
+                Ast *op = ast->operand;
+                /* C typed the operator wide to wrap it, `(unsigned)-x`;
+                 * HolyC types `-x` as x's U32, and a U32 to U32 cast
+                 * does nothing. Going through the wide type narrows */
+                if (bapIsInt(ast->type) && ast->type->size < 8 &&
+                    op->type && bapIsInt(op->type) && op->type->size == 8 &&
+                    (op->kind == AST_UNOP || op->kind == AST_BINOP)) {
+                    x = bapCast(b, op->type, x, b->lvl);
+                }
                 return bapCast(b, ast->type, x, b->lvl);
             }
         case AST_TERNARY: {
