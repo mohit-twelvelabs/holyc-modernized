@@ -3417,6 +3417,26 @@ static Ast *parseCFunctionDeclarator(Cctrl *cc, AstType *type,
     return fn;
 }
 
+/* `static` gives a function internal linkage: no symbol another
+ * translation unit could clash with. In C it holds from the first
+ * declaration on, `static int f(void); int f(void) { ... }` included. */
+static Ast *parseLinkage(Cctrl *cc, Ast *fn, int is_static) {
+    if (!fn || (fn->kind != AST_FUNC && fn->kind != AST_FUN_PROTO) ||
+        !fn->fname) {
+        return fn;
+    }
+    if (is_static) {
+        if (!cc->static_fns) cc->static_fns = setNew(16, &set_cstring_type);
+        if (!setHas(cc->static_fns, fn->fname->data)) {
+            setAdd(cc->static_fns, strdup(fn->fname->data));
+        }
+    }
+    if (cc->static_fns && setHas(cc->static_fns, fn->fname->data)) {
+        fn->flags |= AST_FLAG_STATIC_FN;
+    }
+    return fn;
+}
+
 Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
     Ast *variable, *asm_block, *asm_func, *extern_func, *ast;
     AstType *type = NULL;
@@ -3792,8 +3812,8 @@ declarator:
                 cctrlRaiseException(cc,"Identifier expected in declarator");
             }
             if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
-                return parseCFunctionDeclarator(cc, type, dname, fn_params,
-                                                base);
+                return parseLinkage(cc, parseCFunctionDeclarator(cc, type,
+                            dname, fn_params, base), is_static);
             }
             fnptr_name = *dname;
             name = &fnptr_name;
@@ -3947,7 +3967,9 @@ declarator:
                         "Function `%.*s` cannot follow a `,` in a variable declaration",
                         name->len, name->start);
             }
-            Ast *fn = parseFunctionOrDef(cc,type,name->start,name->len,0);
+            Ast *fn = parseLinkage(cc,
+                    parseFunctionOrDef(cc,type,name->start,name->len,0),
+                    is_static);
             /* Anchor to the name token - covers prototypes too, and
              * corrects the in-function anchor (a token get+rewind
              * between name and call left the hint on the `(`). */

@@ -175,6 +175,9 @@ typedef struct Cctrl {
     AstType *tmp_decl_base;
     /* Was the declaration `tmp_decl_base` belongs to `static` */
     int tmp_decl_static;
+    /* Functions declared `static` so far (char *): their definition has
+     * internal linkage even when it does not repeat the word */
+    struct Set *static_fns;
 
     /* When parsing & converting to assembly these keep a reference to the
      * current loop's labels */

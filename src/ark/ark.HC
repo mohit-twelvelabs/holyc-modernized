@@ -940,10 +940,29 @@ U8 *EnvOr(U8 *name, U8 *fallback)
   return fallback;
 }
 
+/* Run as a bare `ark`, the shell found it on $PATH: find it the same way */
+U8 *OnPath(U8 *name)
+{
+  U8 *path = getenv("PATH");
+  if (!path) return NULL;
+  U8 *p = path;
+  while (TRUE) {
+    U8 *end = StrFirstOcc(p, ":");
+    I64 len = end ? end - p : StrLen(p);
+    U8 *dir = len ? DupN(p, len) : ".";
+    U8 *cand = StrPrint(NULL, "%s/%s", dir, name);
+    if (access(cand, 1) == 0) return cand;   /* X_OK */
+    if (!end) break;
+    p = end + 1;
+  }
+  return NULL;
+}
+
 U0 Setup(U8 *argv0)
 {
   U8 *self_dir = NULL;
-  if (StrFirstOcc(argv0, "/")) {
+  if (!StrFirstOcc(argv0, "/")) argv0 = OnPath(argv0);
+  if (argv0) {
     U8 *self = realpath(argv0, NULL);
     if (self) {
       self_dir = Dup(self);

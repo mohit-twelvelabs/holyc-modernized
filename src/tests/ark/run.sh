@@ -61,6 +61,24 @@ check "baptize --judge" 0 "^ok   psalter baptized" \
 check "baptized files" 0 "" test -s "$FIX/psalter/build/holy/00-psalter.HC" \
     -a -s "$FIX/psalter/build/holy/01-psalter_test.HC"
 
+# a `static` name in one C file must not clash with the same in another
+check "statics, judge" 0 "^ok   brothers \(2 lines of output agree\)" \
+    "$ARK" judge "$FIX/brothers"
+check "statics, baptize --judge" 0 "^ok   brothers baptized" \
+    "$ARK" baptize --judge "$FIX/brothers"
+
+# installed as <prefix>/bin/ark and run by bare name from $PATH, ark
+# finds its hcc beside it and its registry in <prefix>/share/ark
+mkdir -p "$TMP/pfx/bin" "$TMP/pfx/share/ark/covenants"
+cp "$ARK" "$TMP/pfx/bin/ark"
+printf '#!/bin/sh\nexec %s "$@"\n' "$ARK_HCC" > "$TMP/pfx/bin/hcc"
+chmod +x "$TMP/pfx/bin/hcc"
+cp -R "$FIX/brothers" "$TMP/pfx/share/ark/covenants/brothers"
+check "bare name, registry" 0 "^name     brothers" \
+    env -u ARK_REGISTRY -u ARK_HCC PATH="$TMP/pfx/bin:$PATH" ark info brothers
+check "bare name, judge" 0 "^ok   brothers" \
+    env -u ARK_REGISTRY -u ARK_HCC PATH="$TMP/pfx/bin:$PATH" ark judge brothers
+
 # judge must fail when hcc and cc disagree, in every mode
 check "judge: output" 1 "FAIL diverge-output \[aot\]
 FAIL diverge-output \[O\]

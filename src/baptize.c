@@ -1846,6 +1846,10 @@ static AoStr *bapFunction(Bap *b, Ast *fn, int proto_only, List *statics) {
     AstType *ret = ft ? ft->rettype : NULL;
     bapDefine(b, ret);
     AoStr *decl = bapDecl(b, ret, head->data);
+    if (fn->flags & AST_FLAG_STATIC_FN) {
+        /* internal linkage, as in the C: another file may reuse the name */
+        decl = aoStrPrintf("static %s", decl->data);
+    }
     if (fn->params) {
         for (u64 i = 0; i < fn->params->size; ++i) {
             Ast *p = fn->params->entries[i];

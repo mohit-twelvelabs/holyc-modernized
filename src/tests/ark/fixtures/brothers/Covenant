@@ -1,0 +1,5 @@
+# Two C files that each keep a `static` function and variable of the
+# same names: `static` keeps each one to its own file, so they link
+name = brothers
+c    = cain.c abel.c
+test = test.c

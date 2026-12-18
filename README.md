@@ -343,15 +343,15 @@ ark new psalm                 # psalm/Covenant and psalm/Main.HC
 ark run psalm -- a b          # under hcc -jit
 ark build psalm -O            # psalm/build/psalm
 ark judge cjson               # cc vs hcc -jit, AOT and -O must agree
-ark baptize --judge cjson     # the C as one HolyC file, judged the same
+ark baptize --judge cjson     # each C file as HolyC, judged the same
 ```
 
 A HolyC program uses a C library by naming it: with `uses = cjson` in its
 Covenant, `#include "cJSON.h"` and calls to `cJSON_Parse` work from
 `Main.HC`. Fetched sources and builds go in `$ARK_HOME` (default
 `~/.ark`). Named packages come from `<prefix>/share/ark/covenants`
-(`$ARK_REGISTRY`), which `./covenants` installs to. `$ARK_HCC` and
-`$ARK_CC` choose the compilers (`$ARK_CC` also links the shared library
+(`$ARK_REGISTRY`), which `./covenants` installs to. `$ARK_HCC` (default:
+the `hcc` beside `ark`) and `$ARK_CC` choose the compilers (`$ARK_CC` also links the shared library
 for `-jit`). `make libs-test` judges every Covenant there, and
 `make ark-test` tests Ark itself.
 
