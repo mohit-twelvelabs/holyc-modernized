@@ -5,7 +5,7 @@ CFLAGS         ?= '-Wextra -Wall -Wpedantic'
 
 default: all
 
-.PHONY: all unit-test jit-unit-test cdiff-test machine-test lsp-test
+.PHONY: all unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test check machine-test lsp-test
 
 # To add sqlite3 support add -DHCC_LINK_SQLITE3=1 to the below like so:
 #```
@@ -47,6 +47,27 @@ jit-unit-test:
 # (AOT, -jit, -O) and must print the same and exit the same.
 cdiff-test:
 	./src/tests/cdiff/run.sh
+
+# C ABI: hcc and cc objects linked both ways (structs by value, structs
+# through `...`, callbacks), and HolyC calling C through a header.
+interop-test:
+	./src/tests/interop/run.sh
+
+# c-testsuite at a pinned commit (fetched into ./build/corpus), every
+# test in -jit, AOT and -O. Fails on a regression against
+# src/tests/corpus/known-failures.txt.
+corpus-test:
+	./src/tests/corpus/run.sh
+
+# cJSON, jsmn and tinyexpr at pinned commits (fetched into ./build/libs),
+# each test program's output compared with the C compiler's build.
+libs-test:
+	./src/tests/libs/run.sh
+
+# Everything hermetic. corpus-test and libs-test fetch once over the
+# network, then reuse ./build.
+check: unit-test jit-unit-test cdiff-test interop-test corpus-test libs-test
+	./src/tests/run.sh --cflags=-O
 
 # The assembler, encoders and machine IR, tested on their own.
 machine-test:
