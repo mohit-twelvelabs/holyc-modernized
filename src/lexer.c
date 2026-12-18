@@ -2632,7 +2632,10 @@ static int ppEvalIf(Map *macro_defs, Lexer *l) {
                          (t->tk_type == TK_IDENT && t->len == 7 &&
                           !memcmp(t->start, "defined", 7));
         int is_has = t->tk_type == TK_IDENT && ppIsHasOperator(t);
-        int is_has_include = is_has && t->len >= 13 &&
+        /* Not __has_include_next: #include_next is plain #include
+         * here, so claiming a next header would send the header down a
+         * branch hcc cannot follow */
+        int is_has_include = is_has && t->len == 13 &&
                              !memcmp(t->start, "__has_include", 13);
         if (is_defined) {
             int paren = 0;
