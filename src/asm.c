@@ -288,6 +288,13 @@ char *asmNormaliseFunctionName(Cctrl *cc, AoStr *fname) {
             aoStrToLowerCase(newfn);
         }
     }
+    /* A C `main` steps aside the same way when the initialiser driver
+     * takes the entry symbol; the driver calls it with argc/argv. */
+    if (fname->len == 4 && !strncmp(fname->data, str_lit("main")) &&
+        (cc->flags & CCTRL_ASM_HAS_INITIALISERS))
+    {
+        aoStrCatPrintf(newfn, "__hcc_c");
+    }
 
     /* The synthetic initialiser driver is the real entry symbol. */
     if (fname->len == 11 && !strncmp(fname->data, str_lit("__hcc_entry"))) {
@@ -309,41 +316,90 @@ char *asmNormaliseFunctionName(Cctrl *cc, AoStr *fname) {
 
 /* Build the synthetic entry point that runs file-scope initialiser
  * statements (cc->initalisers), shared by every backend (aarch64 /
- * x86_64 AOT and the JIT). Returns NULL when there are no
- * initialisers - then the user's `Main` is the entry point directly.
+ * x86_64 AOT and the JIT). Returns NULL when there is nothing to run:
+ * no initialisers and no `Main`/`main`.
  *
- * When initialisers DO exist the user's `Main` is renamed to `MainFn`
- * and this driver becomes `_main`, so the driver must call `Main`
- * itself - otherwise the program would run the top-level statements
- * and exit without ever entering Main. */
+ * Otherwise this driver becomes the process entry (`_main`), the
+ * user's `Main` is renamed to `MainFn` (a C `main` to `main__hcc_c`),
+ * and the driver sets argc/argv, runs the top-level statements, then
+ * calls the user's entry and returns its value. */
+static int asmInitialisersCall(Cctrl *cc, const char *name) {
+    listForEach(cc->initalisers) {
+        Ast *a = (Ast *)it->value;
+        if (a && a->kind == AST_FUNCALL && a->fname &&
+            a->fname->len == 4 && !strncmp(a->fname->data, name, 4))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 Ast *asmBuildInitialiserMain(Cctrl *cc) {
-    if (listEmpty(cc->initalisers)) return NULL;
+    Ast *user_main = (Ast *)mapGetLen(cc->global_env, str_lit("Main"));
+    Ast *c_main = (Ast *)mapGetLen(cc->global_env, str_lit("main"));
+    if (user_main && user_main->kind != AST_FUNC) user_main = NULL;
+    if (c_main && c_main->kind != AST_FUNC) c_main = NULL;
+
+    /* Nothing to run: a library, or a unit whose entry is elsewhere */
+    if (listEmpty(cc->initalisers) && !user_main && !c_main) return NULL;
     cc->flags |= CCTRL_ASM_HAS_INITIALISERS;
 
     /* A scripting-style file can drive execution itself with a trailing
      * `Main;` at file scope. If the initialisers already call Main,
      * don't auto-call it again. The auto-call only restores the
      * convenience for the "globals + main, no explicit call" case. */
-    int calls_main = 0;
-    listForEach(cc->initalisers) {
-        Ast *a = (Ast *)it->value;
-        if (a && a->kind == AST_FUNCALL && a->fname &&
-            a->fname->len == 4 && !strncmp(a->fname->data, str_lit("Main")))
-        {
-            calls_main = 1;
-            break;
-        }
+    int calls_main = asmInitialisersCall(cc, "Main") ||
+                     asmInitialisersCall(cc, "main");
+
+    /* The driver is the process entry, so it is what receives argc and
+     * argv: store them in the `argc`/`argv` globals before anything
+     * else runs. Nothing else ever wrote them, so reading either - from
+     * Main or from file scope - found zero, and `argv[0]` faulted. */
+    Ast *gargc = (Ast *)mapGetLen(cc->global_env, str_lit("argc"));
+    Ast *gargv = (Ast *)mapGetLen(cc->global_env, str_lit("argv"));
+    Ast *pargc = astLVar(astTypeCopy(ast_int_type), str_lit("__hcc_argc"));
+    Ast *pargv = astLVar(astMakePointerType(astMakePointerType(
+                         astTypeCopy(ast_u8_type))), str_lit("__hcc_argv"));
+    /* Ids restart at 1 for every function, and the initialiser locals
+     * were numbered from whatever function they sat between: reserve
+     * ids none of them can reach. */
+    pargc->lvar_id = 0x7FFFFFF0u;
+    pargv->lvar_id = 0x7FFFFFF1u;
+    Vec *params = astVecNew();
+    vecPush(params, pargc);
+    vecPush(params, pargv);
+    int err = 0;
+    if (gargv) {
+        listPrepend(cc->initalisers,
+                astBinaryOp(AST_BIN_OP_ASSIGN, gargv, pargv, &err));
+    }
+    if (gargc) {
+        listPrepend(cc->initalisers,
+                astBinaryOp(AST_BIN_OP_ASSIGN, gargc, pargc, &err));
     }
 
-    Ast *user_main = (Ast *)mapGetLen(cc->global_env, str_lit("Main"));
+    Ast *entry = NULL;
+    const char *entry_name = NULL;
+    if (!calls_main && user_main) {
+        entry = user_main;
+        entry_name = "Main";
+    } else if (!calls_main && c_main) {
+        entry = c_main;
+        entry_name = "main";
+    }
 
-    if (!calls_main && user_main && user_main->kind == AST_FUNC) {
-        AstType *rt = user_main->type ? user_main->type->rettype : NULL;
+    if (entry) {
+        /* `Main()`, or C's `main(argc, argv)` with as many as it takes */
+        Vec *args = astVecNew();
+        int nparams = entry->params ? (int)entry->params->size : 0;
+        if (nparams >= 1) vecPush(args, pargc);
+        if (nparams >= 2) vecPush(args, pargv);
+        AstType *rt = entry->type ? entry->type->rettype : NULL;
         Ast *call = astFunctionCall(rt ? rt : ast_void_type,
-                                    str_lit("Main"), astVecNew());
+                                    (char *)entry_name, 4, args);
         if (rt && rt->kind != AST_TYPE_VOID) {
-            /* Propagate Main's value as the exit code, matching the
-             * no-initialiser case where Main *is* the entry point. */
+            /* Propagate the entry's value as the exit code */
             listAppend(cc->initalisers, astReturn(call, ast_i32_type));
         } else {
             listAppend(cc->initalisers, call);
@@ -356,12 +412,11 @@ Ast *asmBuildInitialiserMain(Cctrl *cc) {
     }
 
     Ast *body = astCompountStatement(cc->initalisers);
-    Vec *empty_params = astVecNew();
-    AstType *fn_type = astMakeFunctionType(ast_i32_type, empty_params);
+    AstType *fn_type = astMakeFunctionType(ast_i32_type, params);
     /* Named `__hcc_entry` rather than `main` so it doesn't collide with
      * the user's function in global_env; asmNormaliseFunctionName maps
      * it to the real entry symbol. */
-    return astFunction(fn_type, str_lit("__hcc_entry"), empty_params, body,
+    return astFunction(fn_type, str_lit("__hcc_entry"), params, body,
                        cc->initaliser_locals, 0);
 }
 
