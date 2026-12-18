@@ -1482,6 +1482,16 @@ AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
     if ((type = mapGetLen(cc->symbol_table, name, len)) != NULL) {
         return type;
     }
+    /* C: struct and union tags live apart from ordinary names, so
+     * `struct s {...} s;` leaves `s` the variable. A typedef of the
+     * name still makes it a type. */
+    if ((cc->flags & CCTRL_C_SOURCE) &&
+        !(cc->typedefs && mapGetLen(cc->typedefs,name,len)) &&
+        ((cc->localenv && mapGetLen(cc->localenv,name,len)) ||
+         mapGetLen(cc->global_env,name,len)))
+    {
+        return NULL;
+    }
     /* Classes are types */
     if ((type = mapGetLen(cc->clsdefs,name,len)) != NULL) {
         return type;

@@ -9,6 +9,10 @@ Ast *parseCommaExpr(Cctrl *cc);
 Ast *parseTernary(Cctrl *cc, Ast *cond);
 int parseIsTypeStart(Cctrl *cc, Lexeme *tok);
 AstType *parseTypeName(Cctrl *cc);
+AstType *parseMakePointerType(AstType *type);
+AstType *parseCDeclarator(Cctrl *cc, AstType *base, Lexeme **name,
+                          Vec **fn_params);
+AstType *parseCAdjustParamType(AstType *type);
 Ast *parseFunctionArguments(Cctrl *cc, char *fname, int len, s64 terminator);
 Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store);
 void parseDeclInternal(Cctrl *cc, Lexeme **tok, AstType **type);

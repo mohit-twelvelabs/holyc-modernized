@@ -160,6 +160,10 @@ typedef struct AstType {
     AstTypeKind kind;
     int size;
     u8 has_var_args;
+    /* C only: an AST_TYPE_FUNC that is a function, `int f(int)` or
+     * `typedef int fn_t(int)`, rather than hcc's usual reading of the
+     * type as a pointer to one. A pointer to it is the plain FUNC. */
+    u8 c_fn_object;
 
     /* Alignment of a struct or union */
     u32 alignment;

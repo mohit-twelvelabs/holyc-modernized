@@ -56,6 +56,17 @@ AstType *parseReturnAuto(Cctrl *cc, Ast *retval) {
     }
 }
 
+/* A pointer to `type`. hcc spells a function pointer as the function
+ * type itself, so a pointer to a C function type is that type */
+AstType *parseMakePointerType(AstType *type) {
+    if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
+        AstType *fn = astTypeCopy(type);
+        fn->c_fn_object = 0;
+        return fn;
+    }
+    return astMakePointerType(type);
+}
+
 AstType *parsePointerType(Cctrl *cc, AstType *type) {
     Lexeme *tok;
     while (1) {
@@ -64,7 +75,7 @@ AstType *parsePointerType(Cctrl *cc, AstType *type) {
             cctrlTokenRewind(cc);
             return type;
         }
-        type = astMakePointerType(type);
+        type = parseMakePointerType(type);
     }
     return type;
 }
@@ -155,6 +166,120 @@ Ast *parseFunctionPointer(Cctrl *cc, AstType *rettype) {
     return ast;
 }
 
+/* ---- C declarators ----
+ *
+ * declarator  := '*'* direct
+ * direct      := name? suffix* | '(' declarator ')' suffix*
+ * suffix      := '[' n? ']' | '(' params ')'
+ *
+ * A parenthesised declarator binds tighter than the suffixes after it:
+ * `int (*p)[3]` is a pointer to int[3], `int (*f(int))(char)` a function
+ * of int returning a pointer to a function of char. The inner part is
+ * read against a placeholder and the placeholder swapped, afterwards,
+ * for the type the outer suffixes make. */
+
+/* Rebuild `t` with `hole` replaced by `with` */
+static AstType *parseDeclRebuild(AstType *t, AstType *hole, AstType *with) {
+    if (t == hole) return with;
+    switch (t->kind) {
+        case AST_TYPE_POINTER:
+            return parseMakePointerType(parseDeclRebuild(t->ptr, hole, with));
+        case AST_TYPE_ARRAY:
+            return astMakeArrayType(parseDeclRebuild(t->ptr, hole, with),
+                                    t->len);
+        case AST_TYPE_FUNC: {
+            if (!t->rettype) return t;
+            AstType *fn = astMakeFunctionType(
+                    parseDeclRebuild(t->rettype, hole, with), t->params);
+            fn->has_var_args = t->has_var_args;
+            fn->c_fn_object = t->c_fn_object;
+            return fn;
+        }
+        default:
+            return t;
+    }
+}
+
+/* After a `(`: does a nested declarator follow, rather than the
+ * parameters of an abstract function type (`int (int)`, `int ()`)? */
+static int parseIsNestedDeclarator(Cctrl *cc) {
+    Lexeme *next = cctrlTokenPeekBy(cc, 1);
+    if (!next) return 0;
+    if (tokenPunctIs(next, '*') || tokenPunctIs(next, '(') ||
+        tokenPunctIs(next, '[') || tokenPunctIs(next, '^')) {
+        return 1;
+    }
+    return next->tk_type == TK_IDENT && !parseIsTypeStart(cc, next);
+}
+
+/* `[n]...` or `(params)` after a declarator's name */
+static AstType *parseDeclSuffixes(Cctrl *cc, AstType *base, Vec **fn_params) {
+    Lexeme *tok = cctrlTokenPeek(cc);
+    if (tokenPunctIs(tok, '[')) {
+        return parseArrayDimensions(cc, base);
+    }
+    if (tokenPunctIs(tok, '(')) {
+        cctrlTokenGet(cc);
+        AstType *fn = parseFunctionPointerParams(cc, base);
+        fn->c_fn_object = 1;
+        if (fn_params) *fn_params = fn->params;
+        return fn;
+    }
+    return base;
+}
+
+static AstType *parseCDeclaratorInternal(Cctrl *cc, AstType *type,
+                                         Lexeme **name, Vec **fn_params)
+{
+    while (1) {
+        Lexeme *t = cctrlTokenPeek(cc);
+        if (tokenKwIs(t, KW_VOLATILE)) {
+            cctrlTokenGet(cc);         /* `int * volatile p` */
+        } else if (tokenPunctIs(t, '*')) {
+            cctrlTokenGet(cc);
+            type = parseMakePointerType(type);
+        } else {
+            break;
+        }
+    }
+    Lexeme *tok = cctrlTokenPeek(cc);
+    if (tokenPunctIs(tok, '(') && parseIsNestedDeclarator(cc)) {
+        cctrlTokenGet(cc);
+        AstType *hole = astTypeCopy(ast_int_type);
+        AstType *inner = parseCDeclaratorInternal(cc, hole, name, fn_params);
+        cctrlTokenExpect(cc, ')');
+        AstType *outer = parseDeclSuffixes(cc, type, NULL);
+        return parseDeclRebuild(inner, hole, outer);
+    }
+    if (tok && tok->tk_type == TK_IDENT) {
+        *name = cctrlTokenGet(cc);
+        return parseDeclSuffixes(cc, type, fn_params);
+    }
+    /* Abstract: no name */
+    return parseDeclSuffixes(cc, type, NULL);
+}
+
+/* A C declarator over `base` (pointers not yet read). `*name` gets the
+ * declared name, or NULL for an abstract declarator; `*fn_params`, if
+ * asked for, the parameters when the name is declared a function. */
+AstType *parseCDeclarator(Cctrl *cc, AstType *base, Lexeme **name,
+                          Vec **fn_params)
+{
+    *name = NULL;
+    if (fn_params) *fn_params = NULL;
+    return parseCDeclaratorInternal(cc, base, name, fn_params);
+}
+
+/* What a C parameter of `type` really is: arrays and functions are
+ * passed as pointers */
+AstType *parseCAdjustParamType(AstType *type) {
+    if (type->kind == AST_TYPE_ARRAY) return astMakePointerType(type->ptr);
+    if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
+        return parseMakePointerType(type);
+    }
+    return type;
+}
+
 Ast *parseDefaultFunctionParam(Cctrl *cc, Ast *var) {
     if (var->type->kind == AST_TYPE_ARRAY) {
         cctrlRaiseException(cc,"Cannot have a default value of type array");
@@ -210,6 +335,63 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
             /* Var args _has_ to be last */
             cctrlTokenExpect(cc,terminator);
             return params;
+        }
+
+        if (cc->flags & CCTRL_C_SOURCE) {
+            /* Every C parameter shape through the one declarator:
+             * `int x[static 5]`, `int (*)[3]`, `int (int)`, `char **` */
+            Lexeme *dname;
+            type = parseCDeclarator(cc, parseDeclSpec(cc), &dname, NULL);
+            if (!dname && arg_count == 0 && type->kind == AST_TYPE_VOID &&
+                tokenPunctIs(cctrlTokenPeek(cc), terminator)) {
+                cctrlTokenGet(cc);
+                return params;
+            }
+            arg_count++;
+            type = parseCAdjustParamType(type);
+            if (type->kind == AST_TYPE_FUNC) {
+                static int anon_fnptr_param = 0;
+                char *fpname = dname ? dname->start
+                             : mprintf("__fnptr_anonp%d", anon_fnptr_param++);
+                int fplen = dname ? dname->len : (int)strlen(fpname);
+                var = astFunctionPtr(type, fpname, fplen, type->params);
+                if (!mapAddOrErr(cc->localenv,var->fname->data,var)) {
+                    cctrlRaiseException(cc,"variable %s already declared",
+                            astLValueToString(var,0));
+                }
+            } else {
+                var = dname ? astLVar(type, dname->start, dname->len)
+                            : astLVar(type, "_unknown", 7);
+                if (dname) {
+                    var->line = dname->line;
+                    var->col = dname->col;
+                    if (store &&
+                        !mapAddOrErr(cc->localenv,var->lname->data,var)) {
+                        cctrlRaiseException(cc,"variable %s already declared",
+                                astLValueToString(var,0));
+                    }
+                }
+            }
+            if (cc->tmp_locals) {
+                listAppend(cc->tmp_locals, var);
+            }
+            tok = cctrlTokenGet(cc);
+            if (tokenPunctIs(tok, '=')) {
+                /* HolyC default argument, as in tos.HH */
+                Ast *def = parseDefaultFunctionParam(cc, var);
+                if (type->kind == AST_TYPE_FUNC) var->default_fn = def;
+                var = def;
+                tok = cctrlTokenGet(cc);
+            }
+            vecPush(params, var);
+            if (tokenPunctIs(tok, terminator)) {
+                return params;
+            }
+            if (!tokenPunctIs(tok, ',')) {
+                cctrlRaiseException(cc,"Comma expected, got %s",
+                        lexemeToString(tok));
+            }
+            continue;
         }
 
         type = parseDeclSpec(cc);
@@ -501,6 +683,21 @@ Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
 AstType *parseTypeName(Cctrl *cc) {
     AstType *type = parseDeclSpec(cc);
     Lexeme *peek = cctrlTokenPeek(cc);
+    if ((cc->flags & CCTRL_C_SOURCE) &&
+        (tokenPunctIs(peek, '(') || tokenPunctIs(peek, '[')))
+    {
+        /* Any abstract declarator: `int (*)[3]`, `int (*(*)(void))(int)` */
+        Lexeme *name;
+        type = parseCDeclarator(cc, type, &name, NULL);
+        if (name) {
+            cctrlRaiseException(cc, "Unexpected name `%.*s` in a type name",
+                    name->len, name->start);
+        }
+        if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
+            return parseMakePointerType(type);
+        }
+        return type;
+    }
     if (tokenPunctIs(peek, '(') && tokenPunctIs(cctrlTokenPeekBy(cc, 1), '*')) {
         int has_var_args = 0;
         Map *saved_env = cc->localenv;
@@ -582,6 +779,16 @@ static AstType *parseArrayDimensionsInternal(Cctrl *cc, AstType *base_type) {
         return NULL;
     }
 
+    /* C99 `[static 5]`, `[volatile 5]` (const and restrict never get here) */
+    while (tokenKwIs(cctrlTokenPeek(cc), KW_STATIC) ||
+           tokenKwIs(cctrlTokenPeek(cc), KW_VOLATILE)) {
+        cctrlTokenGet(cc);
+    }
+    /* C99 `[*]`: a VLA parameter of unspecified size */
+    if (tokenPunctIs(cctrlTokenPeek(cc), '*') &&
+        tokenPunctIs(cctrlTokenPeekBy(cc, 1), ']')) {
+        cctrlTokenGet(cc);
+    }
     next_tok = cctrlTokenPeek(cc);
 
     if (!tokenPunctIs(next_tok, ']')) {
@@ -725,6 +932,9 @@ static void parseFunctionArgumentCheck(Cctrl *cc, Ast *def, Vec *argv, char *fna
     int param_count = params ? (int)params->size : 0;
     int arg_count = argv ? (int)argv->size : 0;
     int default_count = 0, required_count = 0, fixed_param_count = param_count;
+
+    /* C: `int f();` says nothing of the parameters - any call goes */
+    if ((cc->flags & CCTRL_C_SOURCE) && param_count == 0) return;
 
     /* count fixed/default/required params and find the varargs point if it exists */
     for (int i = 0; i < param_count; ++i) {
@@ -1250,6 +1460,20 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
         parseExpr(cc, 16);
         cctrlTokenExpect(cc, ')');
         return value;
+    }
+
+    if (is_lparen && len == 25 &&
+        !memcmp(name, "__builtin_hcc_va_indirect", 25)) {
+        /* <stdarg.h>: 1 when a variadic `type` travels as a pointer to a
+         * copy - AAPCS64, an aggregate over 16 bytes that is not an HFA */
+        AstType *type = parseTypeName(cc);
+        cctrlTokenExpect(cc, ')');
+        int el = 0, count = 0;
+        int indirect = (type->kind == AST_TYPE_CLASS ||
+                        type->kind == AST_TYPE_UNION) &&
+                       !type->is_intrinsic &&
+                       astAapcsClassify(type, &el, &count) == AAPCS_INDIRECT;
+        return astI64Type(indirect);
     }
 
     if ((ast = cctrlGetVar(cc, name, len)) == NULL) {

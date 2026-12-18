@@ -37,6 +37,10 @@ Ast *parseForStatement(Cctrl *cc);
 Ast *parseVariableInitialiser(Cctrl *cc, Ast *var, s64 terminator_flags);
 Ast *parseDecl(Cctrl *cc);
 Ast *parseDeclOrStatement(Cctrl *cc);
+Ast *parseFunctionOrDefTail(Cctrl *cc, AstType *rettype, char *fname,
+                            int len, int is_inline, Vec *params,
+                            int has_var_args, int name_line, int name_col,
+                            u32 name_file);
 Ast *parseCompoundStatement(Cctrl *cc);
 Ast *parseTryStatement(Cctrl *cc);
 Ast *parseThrowStatement(Cctrl *cc);
@@ -1131,11 +1135,26 @@ void parseTypedef(Cctrl *cc) {
     }
 
     while (1) {
-        AstType *type = parsePointerType(cc, base);
-        Lexeme *tok = cctrlTokenGet(cc);
+        AstType *type;
+        Lexeme *tok;
         char *name = NULL;
         int name_len = 0;
 
+        if ((cc->flags & CCTRL_C_SOURCE) &&
+            cctrlTokenPeek(cc)->tk_type != TK_KEYWORD)
+        {
+            Lexeme *dname;
+            type = parseCDeclarator(cc, base, &dname, NULL);
+            if (!dname) {
+                cctrlRaiseException(cc, "Expected a name in typedef");
+            }
+            name = dname->start;
+            name_len = dname->len;
+            goto add_typedef;
+        }
+
+        type = parsePointerType(cc, base);
+        tok = cctrlTokenGet(cc);
         if (tokenPunctIs(tok, '(')) {
             /* Function pointer: (*Name)(args) */
             cc->localenv = cctrlCreateAstMap(cc);
@@ -1166,6 +1185,7 @@ void parseTypedef(Cctrl *cc) {
                     tok ? tok->len : 0, tok ? tok->start : "");
         }
 
+add_typedef:;
         char *key = strndup(name, name_len);
         /* A class and a typedef of the same name are the same thing */
         if (!(mapGetLen(cc->clsdefs, name, name_len) == type ||
@@ -2319,7 +2339,45 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
                 parseRegModifier(cc, &pinned_kind, &pinned_reg);
                 peek = cctrlTokenPeek(cc);
 
-                if (!tokenPunctIs(peek,'(')) {
+                if (cc->flags & CCTRL_C_SOURCE) {
+                    Lexeme *dname;
+                    type = parseCDeclarator(cc, next_type, &dname, NULL);
+                    if (!dname) {
+                        cctrlRaiseException(cc,"Expected type declaration with identifer got '%.*s' - should be"ESC_BLUE" '%s "ESC_RESET ESC_BOLD"<var_name>'",
+                                peek->len, peek->start, astTypeToString(next_type));
+                    }
+                    if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
+                        /* `int f(char *);` in a block: a prototype */
+                        if (!mapGetLen(cc->global_env, dname->start, dname->len)) {
+                            AstType *fty = parseMakePointerType(type);
+                            Ast *proto = astFunction(fty, dname->start,
+                                    dname->len, fty->params, NULL, NULL,
+                                    fty->has_var_args);
+                            proto->kind = AST_FUN_PROTO;
+                            mapAdd(cc->global_env, proto->fname->data, proto);
+                        }
+                        tok = cctrlTokenGet(cc);
+                        if (tokenPunctIs(tok, ',')) continue;
+                        if (tokenPunctIs(tok, ';')) break;
+                        cctrlRaiseException(cc,"Expected `,` or `;` after the prototype of `%.*s`",
+                                dname->len, dname->start);
+                    }
+                    if (type->kind == AST_TYPE_FUNC) {
+                        var = astFunctionPtr(type, dname->start, dname->len,
+                                             type->params);
+                        mapAdd(cc->localenv, var->fname->data, var);
+                    } else {
+                        var = astLVar(type, dname->start, dname->len);
+                        var->line = dname->line;
+                        var->col = dname->col;
+                        var->pinned_kind = pinned_kind;
+                        var->pinned_reg = pinned_reg;
+                        if (!mapAddOrErr(cc->localenv,var->lname->data,var)) {
+                            cctrlRaiseException(cc,"variable `%s` already declared",
+                                    astLValueToString(var,0));
+                        }
+                    }
+                } else if (!tokenPunctIs(peek,'(')) {
                     /* A normal variable */
                     varname = cctrlTokenGet(cc);
                     if (varname->tk_type != TK_IDENT) {
@@ -2893,6 +2951,18 @@ Ast *parseFunctionOrDef(Cctrl *cc, AstType *rettype, char *fname, int len, int i
     astResetLVarId();
 
     Vec *params = parseParams(cc,')',&has_var_args,1);
+    return parseFunctionOrDefTail(cc, rettype, fname, len, is_inline,
+                                  params, has_var_args,
+                                  name_line, name_col, name_file);
+}
+
+/* A function's declarator has been read (its parameters in scope in
+ * cc->localenv): a body, or `;` for a prototype */
+Ast *parseFunctionOrDefTail(Cctrl *cc, AstType *rettype, char *fname,
+                            int len, int is_inline, Vec *params,
+                            int has_var_args, int name_line, int name_col,
+                            u32 name_file)
+{
     Lexeme *tok = cctrlTokenGet(cc);
     if (tokenPunctIs(tok, '{')) {
         Ast *fn = parseFunctionDef(cc,rettype,fname,len,params,
@@ -2903,7 +2973,10 @@ Ast *parseFunctionOrDef(Cctrl *cc, AstType *rettype, char *fname, int len, int i
             fn->file_id = name_file;
         }
         return fn;
-    } else if (tokenPunctIs(tok, ';')) {
+    } else if (tokenPunctIs(tok, ';') ||
+               ((cc->flags & CCTRL_C_SOURCE) && tokenPunctIs(tok, ','))) {
+        /* C: `int f(int), g(int), a;` - the caller reads on past `,` */
+        if (tokenPunctIs(tok, ',')) cctrlTokenRewind(cc);
         if (rettype->kind == AST_TYPE_AUTO) {
             cctrlRaiseException(cc,"auto cannot be used with a function prototype %.*s() at this time",
                     len,fname);
@@ -3466,6 +3539,49 @@ declarator:
 
         static Lexeme fnptr_name;
         if (tokenPunctIs(name,'(') && type != NULL &&
+            (cc->flags & CCTRL_C_SOURCE))
+        {
+            /* `int (*g)(int)`, `int (*p)[3]`, `int (*f(int))(char) {` */
+            Lexeme *dname;
+            Vec *fn_params;
+            cctrlTokenRewind(cc);
+            astResetLVarId();
+            type = parseCDeclarator(cc, type, &dname, &fn_params);
+            if (!dname) {
+                cctrlRaiseException(cc,"Identifier expected in declarator");
+            }
+            if (type->kind == AST_TYPE_FUNC && type->c_fn_object) {
+                /* A function: put its parameters in scope and go on as
+                 * for `T name(params)` */
+                cc->localenv = cctrlCreateAstMap(cc);
+                cc->tmp_locals = astListNew();
+                for (u64 i = 0; fn_params && i < fn_params->size; ++i) {
+                    Ast *param = vecGet(Ast *, fn_params, i);
+                    if (param->kind == AST_LVAR) {
+                        mapAdd(cc->localenv, param->lname->data, param);
+                        listAppend(cc->tmp_locals, param);
+                    } else if (param->kind == AST_FUNPTR) {
+                        mapAdd(cc->localenv, param->fname->data, param);
+                        listAppend(cc->tmp_locals, param);
+                    } else if (param->kind == AST_VAR_ARGS && param->argc) {
+                        mapAdd(cc->localenv, param->argc->lname->data, param->argc);
+                        mapAdd(cc->localenv, param->argv->lname->data, param->argv);
+                        listAppend(cc->tmp_locals, param->argc);
+                        listAppend(cc->tmp_locals, param->argv);
+                    }
+                }
+                Ast *fn = parseFunctionOrDefTail(cc, type->rettype,
+                        dname->start, dname->len, 0, fn_params ? fn_params
+                        : astVecNew(), type->has_var_args, dname->line,
+                        dname->col, ast_file_hint);
+                if (fn && tokenPunctIs(cctrlTokenPeek(cc), ',')) {
+                    parseToplevelDeclEnd(cc, base);
+                }
+                return fn;
+            }
+            fnptr_name = *dname;
+            name = &fnptr_name;
+        } else if (tokenPunctIs(name,'(') && type != NULL &&
             tokenPunctIs(cctrlTokenPeek(cc),'*') &&
             cctrlTokenPeekBy(cc,1) &&
             cctrlTokenPeekBy(cc,1)->tk_type == TK_IDENT)
@@ -3603,7 +3719,7 @@ declarator:
         }
 
         if (tokenPunctIs(tok, '(')) {
-            if (is_next_declarator) {
+            if (is_next_declarator && !(cc->flags & CCTRL_C_SOURCE)) {
                 cctrlRaiseException(cc,
                         "Function `%.*s` cannot follow a `,` in a variable declaration",
                         name->len, name->start);
@@ -3615,6 +3731,10 @@ declarator:
             if (fn) {
                 fn->line = name->line;
                 fn->col = name->col;
+            }
+            if (fn && (cc->flags & CCTRL_C_SOURCE) &&
+                tokenPunctIs(cctrlTokenPeek(cc), ',')) {
+                parseToplevelDeclEnd(cc, base);
             }
             return fn;
         }

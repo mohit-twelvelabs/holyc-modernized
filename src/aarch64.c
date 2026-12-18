@@ -1734,7 +1734,16 @@ static int a64AapcsCallBytes(IrInstr *instr, Vec *args, int callee_va,
             AstType *t = a->byval_struct_type;
             int el = 0, c = 0;
             AapcsClass cl = astAapcsClassify(t, &el, &c);
-            if (cl == AAPCS_INDIRECT) {
+            if (forced) {
+                /* A variadic tail on the stack: by reference past 16
+                 * bytes unless an HFA, else the bytes themselves */
+                if (cl == AAPCS_INDIRECT) {
+                    indirect_bytes += (t->size + 15) & ~15;
+                    nsaa_total += 8;
+                } else {
+                    nsaa_total += (t->size + 7) & ~7;
+                }
+            } else if (cl == AAPCS_INDIRECT) {
                 indirect_bytes += (t->size + 15) & ~15;
                 if (g < 8) g++; else nsaa_total += 8;
             } else if (cl == AAPCS_HFA) {
@@ -1840,7 +1849,19 @@ static void a64EmitCall(A64Ctx *ctx, IrInstr *instr,
             int elem = 0, count = 0;
             AapcsClass cls = astAapcsClassify(t, &elem, &count);
             a64LoadStructAddr(ctx, a);   /* -> x9 */
-            if (cls == AAPCS_INDIRECT) {
+            if (forced) {
+                /* Apple variadic tail: every argument on the stack */
+                if (cls == AAPCS_INDIRECT) {
+                    int dst = copy_base + copy_off;
+                    a64CopyX9ToSp(ctx, t->size, dst);
+                    a64PtrToStack(ctx, dst, nsaa);
+                    nsaa += 8;
+                    copy_off += (t->size + 15) & ~15;
+                } else {
+                    a64CopyX9ToSp(ctx, t->size, nsaa);
+                    nsaa += (t->size + 7) & ~7;
+                }
+            } else if (cls == AAPCS_INDIRECT) {
                 int dst = copy_base + copy_off;
                 a64CopyX9ToSp(ctx, t->size, dst);
                 if (ngrn < 8) {

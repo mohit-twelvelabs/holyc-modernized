@@ -6,7 +6,9 @@
 #   1. abi probe:  main.c/lib.c split across cc and hcc (plain and -O),
 #                  and built whole by hcc (AOT, -jit, -O); every build
 #                  must print what the all-cc build prints.
-#   2. temple.HC:  HolyC including a C header via -I, linked against
+#   2. va_*.c:     structs of every AAPCS class through `...`, caller
+#                  and callee split across cc and hcc.
+#   3. temple.HC:  HolyC including a C header via -I, linked against
 #                  a cc-built object.
 #
 #   ./src/tests/interop/run.sh          (HCC=, CC= override)
@@ -60,7 +62,21 @@ $H whole.c -o whole 2>/dev/null && ./whole > got_aot;  check "abi: hcc whole AOT
 $H -O whole.c -o wholeO 2>/dev/null && ./wholeO > got_O; check "abi: hcc whole -O" want got_O
 $H -jit whole.c > got_jit 2>/dev/null;                  check "abi: hcc whole -jit" want got_jit
 
-# 2. HolyC + C header via -I
+# 2. structs through `...`: hcc's va_arg against cc's caller and back
+"$CC" -w "$HERE/va_main.c" "$HERE/va_lib.c" -o vref && ./vref > vwant
+"$CC" -w -c "$HERE/va_main.c" -o va_main_cc.o
+"$CC" -w -c "$HERE/va_lib.c" -o va_lib_cc.o
+for opt in "" "-O"; do
+    tag="hcc${opt}"
+    $H $opt -c "$HERE/va_main.c" -o "va_main_$tag.o" 2>/dev/null
+    $H $opt -c "$HERE/va_lib.c"  -o "va_lib_$tag.o" 2>/dev/null
+    "$CC" "va_main_$tag.o" va_lib_cc.o $LINK -o "v1$tag" 2>/dev/null && "./v1$tag" > "vgot1$tag"
+    check "varargs: $tag caller + cc callee" vwant "vgot1$tag"
+    "$CC" va_main_cc.o "va_lib_$tag.o" $LINK -o "v2$tag" 2>/dev/null && "./v2$tag" > "vgot2$tag"
+    check "varargs: cc caller + $tag callee" vwant "vgot2$tag"
+done
+
+# 3. HolyC + C header via -I
 "$CC" -w -c "$HERE/temple.c" -I"$HERE" -o temple_cc.o
 for opt in "" "-O"; do
     $H $opt -I "$HERE/inc" -c "$HERE/temple.HC" -o "temple_hc$opt.o" 2>"t$opt.err" || cat "t$opt.err"
