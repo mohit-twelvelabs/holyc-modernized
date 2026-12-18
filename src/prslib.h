@@ -5,6 +5,7 @@
 
 Ast *parseUnaryExpr(Cctrl *cc);
 Ast *parseExpr(Cctrl *cc, int prec);
+Ast *parseCommaExpr(Cctrl *cc);
 Ast *parseTernary(Cctrl *cc, Ast *cond);
 int parseIsTypeStart(Cctrl *cc, Lexeme *tok);
 AstType *parseTypeName(Cctrl *cc);

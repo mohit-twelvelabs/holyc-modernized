@@ -636,8 +636,10 @@ AoStr *lexemeToAoStr(Lexeme *tok) {
             return str;
         }
     }
-    loggerPanic("line %d: Unexpected type %s |%.*s|\n",
-            tok->line,lexemeTypeToString(tok->tk_type),tok->len,tok->start);
+    /* The token ring's sentinel, or a type with no spelling: describing
+     * a token is only ever for a diagnostic, which must still print */
+    aoStrCatPrintf(str, "%.*s", tok->len, tok->start ? tok->start : "?");
+    return str;
 }
 
 char *lexemeToString(Lexeme *tok) {
@@ -2817,6 +2819,11 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                 } else if (ppTryExpand(l, macro_defs, m, t)) {
                     continue;
                 }
+            } else if (!(t->pp_flags & PP_NOEXPAND)) {
+                /* `#define API` then `API int f(void);`: a macro with an
+                 * empty body expands to nothing */
+                Lexeme *flag = mapGetLen(macro_defs, t->start, t->len);
+                if (flag && flag->tk_type == -1) continue;
             }
         }
         return t;

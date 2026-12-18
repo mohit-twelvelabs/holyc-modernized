@@ -1661,6 +1661,11 @@ Ast *parseGetClassField(Cctrl *cc, Ast *cls) {
     if (type->fields == NULL && astIsDeref(cls)) {
         type = cls->operand->type;
     }
+    if (type->fields == NULL) {
+        cctrlRewindUntilStrMatch(cc, tok->start, tok->len, NULL);
+        cctrlRaiseException(cc,"`%.*s` is a member of an incomplete type `%s`",
+                tok->len, tok->start, astTypeToString(cls->type));
+    }
     AstType *field = mapGetLen(type->fields, tok->start, tok->len);
     if (!field) {
         cctrlRewindUntilStrMatch(cc, tok->start, tok->len, NULL);
@@ -1883,6 +1888,26 @@ Ast *parseTernary(Cctrl *cc, Ast *cond) {
     }
     AstType *type = parseTernaryType(cc, &then, &els);
     return astTernary(cond, then, els, type);
+}
+
+/* A full expression. In C that includes the comma operator, `a, b`:
+ * evaluate a, then b, and the value is b's. HolyC has no comma
+ * operator - a `,` there ends the expression for the caller to handle */
+Ast *parseCommaExpr(Cctrl *cc) {
+    Ast *e = parseExpr(cc, 16);
+    if (!e || !(cc->flags & CCTRL_C_SOURCE) ||
+        !tokenPunctIs(cctrlTokenPeek(cc), ',')) {
+        return e;
+    }
+    List *parts = listNew();
+    listAppend(parts, e);
+    while (tokenPunctIs(cctrlTokenPeek(cc), ',')) {
+        cctrlTokenGet(cc);
+        e = parseExpr(cc, 16);
+        if (!e) cctrlRaiseException(cc, "Expected an expression after `,`");
+        listAppend(parts, e);
+    }
+    return astSeq(parts, e->type);
 }
 
 /* C: call any expression of function or pointer-to-function type -
@@ -2226,7 +2251,8 @@ Ast *parsePostFixExpr(Cctrl *cc) {
         }
 
         if (tokenPunctIs(tok,TK_ARROW)) {
-            if (ast->type->kind != AST_TYPE_POINTER) {
+            if (ast->type->kind != AST_TYPE_POINTER &&
+                ast->type->kind != AST_TYPE_ARRAY) {
                 char *type_str = astTypeToString(ast->type);
                 char *var_str = astLValueToString(ast,0);
                 cctrlRaiseException(cc,"Pointer expected got a %s `%s %s`",
@@ -2350,7 +2376,7 @@ Ast *parseUnaryExpr(Cctrl *cc) {
             }
             return astCast(operand, type);
         }
-        ast = parseExpr(cc,16);
+        ast = parseCommaExpr(cc);
         cctrlTokenExpect(cc,')');
         return ast;
     }

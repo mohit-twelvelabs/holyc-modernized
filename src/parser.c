@@ -1314,7 +1314,7 @@ static Ast *parseIfClause(Cctrl *cc, char *term_out) {
             clause = astDecl(var, NULL);
         }
     } else {
-        clause = parseExpr(cc, 16);
+        clause = parseCommaExpr(cc);
     }
 
     Lexeme *t = cctrlTokenGet(cc);
@@ -1406,7 +1406,7 @@ Ast *parseOptExpr(Cctrl *cc) {
         return NULL;
     }
     cctrlTokenRewind(cc);
-    Ast *ast = parseExpr(cc,16);
+    Ast *ast = parseCommaExpr(cc);
     tok = cctrlTokenGet(cc);
     assertTokenIsTerminatorWithMsg(cc,tok,PUNCT_TERM_SEMI|PUNCT_TERM_COMMA, "for loop requires either a conditional statement or a semi colon to terminate the initalisation");
     return ast;
@@ -1655,7 +1655,7 @@ Ast *parseForStatement(Cctrl *cc) {
     if (tokenPunctIs(cctrlTokenPeek(cc), ')')) {
         forstep = NULL;
     } else {
-        forstep = parseExpr(cc,16);
+        forstep = parseCommaExpr(cc);
     }
     cctrlTokenExpect(cc,')');
 
@@ -1690,7 +1690,7 @@ Ast *parseWhileStatement(Cctrl *cc) {
     cc->tmp_loop_end = while_end;
 
     cc->localenv = cctrlCreateAstMap(cc);
-    whilecond = parseExpr(cc,16);
+    whilecond = parseCommaExpr(cc);
     cctrlTokenExpect(cc,')');
 
     Lexeme *peek = cctrlTokenPeek(cc);
@@ -1746,7 +1746,7 @@ Ast *parseDoWhileStatement(Cctrl *cc) {
     }
 
     cctrlTokenExpect(cc, '(');
-    whilecond = parseExpr(cc,16);
+    whilecond = parseCommaExpr(cc);
     cctrlTokenExpect(cc,')');
     cctrlTokenExpect(cc,';');
     cc->localenv = cc->localenv->parent;
@@ -1774,7 +1774,7 @@ Ast *parseContinueStatement(Cctrl *cc) {
 }
 
 Ast *parseReturnStatement(Cctrl *cc) {
-    Ast *retval = parseExpr(cc,16);
+    Ast *retval = parseCommaExpr(cc);
     AstType *check;
     cctrlTokenExpect(cc,';');
     /* A best attempt at trying to get the return type of a function */
@@ -2191,7 +2191,7 @@ Ast *parseStatement(Cctrl *cc) {
     }
 
     cctrlTokenRewind(cc);
-    ast = parseExpr(cc,16);
+    ast = parseCommaExpr(cc);
     tok = cctrlTokenGet(cc);
     assertTokenIsTerminator(cc,tok,PUNCT_TERM_SEMI|PUNCT_TERM_COMMA);
     return ast;

@@ -1143,6 +1143,15 @@ static AstType *astIntResultType(AstBinOp op, AstType *a, AstType *b) {
 }
 
 /* This is pretty gross to look at but, eliminated recursion */
+
+/* The same struct or union type: one tag, or for an anonymous one
+ * (`typedef struct {...} P;`) the very same definition */
+static int astSameAggregate(AstType *a, AstType *b) {
+    if (a == b) return 1;
+    if (a->fields && a->fields == b->fields) return 1;
+    return a->clsname && b->clsname && aoStrCmp(a->clsname, b->clsname);
+}
+
 AstType *astGetResultType(AstBinOp op, AstType *a, AstType *b) {
     AstType *tmp;
     AstType *ptr1, *ptr2;
@@ -1239,8 +1248,7 @@ start_routine:
             if (op == AST_BIN_OP_ASSIGN &&
                 ptr2->kind == AST_TYPE_CLASS &&
                 !ptr1->is_intrinsic && !ptr2->is_intrinsic &&
-                ptr1->clsname && ptr2->clsname &&
-                aoStrCmp(ptr1->clsname, ptr2->clsname))
+                astSameAggregate(ptr1, ptr2))
             {
                 return astTypeCopy(ptr1);
             }
@@ -1253,6 +1261,13 @@ start_routine:
             } else {
                 goto error;
             }
+        case AST_TYPE_UNION:
+            /* Union copy, as for a class */
+            if (op == AST_BIN_OP_ASSIGN && ptr2->kind == AST_TYPE_UNION &&
+                astSameAggregate(ptr1, ptr2)) {
+                return astTypeCopy(ptr1);
+            }
+            goto error;
         default:
             break;
     }
