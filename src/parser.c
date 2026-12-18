@@ -1967,6 +1967,10 @@ Ast *parseDefaultStatement(Cctrl *cc) {
     AoStr *default_label = astMakeLabel();
     /* set here so this is non-null for the next call to parseStatement */
     cc->tmp_default_case = astDefault(default_label,stmts);
+    /* Where it sits among the cases: control falls into it from the
+     * case before and out of it into the case after */
+    cc->tmp_default_case->case_begin =
+        cc->tmp_case_list ? (s64)cc->tmp_case_list->size : 0;
 
     do {
         Ast *stmt = parseStatement(cc);

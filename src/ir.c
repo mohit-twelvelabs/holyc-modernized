@@ -3100,36 +3100,35 @@ void irLowerSwitch(IrCtx *ctx, Ast *ast) {
         irBlockAddInstr(ctx, j);
     }
 
-    /* Case bodies - each falls through to the next on no break. */
-    for (int i = 0; i < n; i++) {
-        irFnAddBlock(ctx->cur_func, body_blocks[i]);
-        ctx->cur_block = body_blocks[i];
-        Ast *_case = (Ast *)ast->cases->entries[i];
-        if (_case->case_asts) {
-            listForEach(_case->case_asts) {
-                irLowerAst(ctx, (Ast *)it->value);
-            }
-        }
-        if (!ctx->cur_block->sealed) {
-            IrBlock *next = (i + 1 < n)
-                ? body_blocks[i + 1] : default_block;
-            IrInstr *j = irJump(ctx->cur_func, ctx->cur_block,
-                    next);
-            irBlockAddInstr(ctx, j);
-        }
-    }
-
+    /* The bodies in source order, `default` among them where it was
+     * written - each falls through to the next on no break. */
+    int def_at = -1;
     if (ast->case_default) {
-        irFnAddBlock(ctx->cur_func, default_block);
-        ctx->cur_block = default_block;
-        if (ast->case_default->case_asts) {
-            listForEach(ast->case_default->case_asts) {
+        def_at = (int)ast->case_default->case_begin;
+        if (def_at < 0 || def_at > n) def_at = n;
+    }
+    int nbodies = n + (ast->case_default ? 1 : 0);
+    for (int b = 0; b < nbodies; b++) {
+        int is_def = b == def_at;
+        int ci = (def_at >= 0 && b > def_at) ? b - 1 : b;
+        IrBlock *blk = is_def ? default_block : body_blocks[ci];
+        List *stmts = is_def ? ast->case_default->case_asts
+                             : ((Ast *)ast->cases->entries[ci])->case_asts;
+        irFnAddBlock(ctx->cur_func, blk);
+        ctx->cur_block = blk;
+        if (stmts) {
+            listForEach(stmts) {
                 irLowerAst(ctx, (Ast *)it->value);
             }
         }
         if (!ctx->cur_block->sealed) {
-            IrInstr *j = irJump(ctx->cur_func, ctx->cur_block,
-                    end_block);
+            IrBlock *next = end_block;
+            if (b + 1 < nbodies) {
+                int nb = b + 1;
+                next = nb == def_at ? default_block
+                     : body_blocks[(def_at >= 0 && nb > def_at) ? nb - 1 : nb];
+            }
+            IrInstr *j = irJump(ctx->cur_func, ctx->cur_block, next);
             irBlockAddInstr(ctx, j);
         }
     }

@@ -2867,6 +2867,16 @@ static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
                  * empty body expands to nothing */
                 Lexeme *flag = mapGetLen(macro_defs, t->start, t->len);
                 if (flag && flag->tk_type == -1) continue;
+                if (flag && (l->flags & CCF_C_SOURCE) &&
+                    flag->tk_type != TK_PP_MACRO)
+                {
+                    /* Its value now, at the place it is used */
+                    int line = t->line, col = t->col;
+                    *t = *flag;
+                    t->line = line;
+                    t->col = col;
+                    t->pp_flags = 0;
+                }
             }
         }
         return t;

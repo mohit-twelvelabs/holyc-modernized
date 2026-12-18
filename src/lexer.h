@@ -182,6 +182,9 @@
 #define LEX_NUM_UNSIGNED (1<<0)
 #define LEX_NUM_LONG     (1<<1)
 #define CCF_PP_BODY           (1<<9)
+/* C source: a constant object-like macro is substituted as it is read,
+ * so a later #undef / #define of the name cannot reach back */
+#define CCF_C_SOURCE          (1<<10)
 
 #define LEXEME_RAW_PUNCT              (1<<0)
 #define LEXEME_ENCODE_PUNCT           (1<<1)
