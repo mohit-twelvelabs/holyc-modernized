@@ -33,7 +33,8 @@ for src in "${files[@]}"; do
     name="$(basename "$src" .c)"
     if ! "$CC" -w -Wno-parentheses -include stdio.h -include stdlib.h -include string.h \
             "$src" -o "$TMP/$name.ref" 2>"$TMP/$name.ccerr"; then
-        echo "SKIP $name: the C compiler rejects it"; cat "$TMP/$name.ccerr"
+        echo "FAIL $name: the reference C compiler rejects it"; cat "$TMP/$name.ccerr"
+        fail=$((fail+1)); failed+=("$name")
         continue
     fi
     "$TMP/$name.ref" >"$TMP/$name.want" 2>/dev/null; want_rc=$?

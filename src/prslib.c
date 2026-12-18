@@ -78,6 +78,18 @@ AstType *parseFunctionPointerType(Cctrl *cc,
     Lexeme *fname;
     cctrlTokenExpect(cc,'*');
     fname = cctrlTokenGet(cc);
+    if (tokenPunctIs(fname, ')')) {
+        /* Unnamed, as in a prototype: `int f(int (*)(int));` */
+        static int anon_fnptr = 0;
+        char *anon = mprintf("__fnptr_anon%d", anon_fnptr++);
+        cctrlTokenRewind(cc);
+        *fnptr_name = anon;
+        *fnptr_name_len = (int)strlen(anon);
+        cctrlTokenExpect(cc,')');
+        cctrlTokenExpect(cc,'(');
+        Vec *params = parseParams(cc,')',&has_var_args,0);
+        return astMakeFunctionType(rettype, params);
+    }
     if (fname->tk_type != TK_IDENT) {
         cctrlRaiseException(cc,"Expected function pointer name got: %s",
                 lexemeToString(fname));
@@ -606,7 +618,17 @@ void parseDeclInternal(Cctrl *cc, Lexeme **tok, AstType **type) {
 
 Ast *findFunctionDecl(Cctrl *cc, char *fname, int len) {
     Ast *decl;
+    /* A local function pointer shadows a global of the same name */
+    if (cc->localenv && (decl = mapGetLen(cc->localenv,fname,len)) != NULL &&
+        (decl->kind == AST_FUNPTR || decl->kind == AST_LVAR)) {
+        return decl;
+    }
     if ((decl = mapGetLen(cc->global_env,fname,len)) != NULL) {
+        if (decl->kind == AST_GVAR && decl->type &&
+            decl->type->kind == AST_TYPE_FUNC) {
+            /* `int (*g)(int);` at file scope */
+            return decl;
+        }
         if (decl->kind == AST_FUNC ||
             decl->kind == AST_EXTERN_FUNC ||
             decl->kind == AST_FUN_PROTO || decl->kind == AST_ASM_FUNC_BIND) {
@@ -1117,6 +1139,7 @@ Ast *parseFunctionArguments(Cctrl *cc, char *fname, int len, s64 terminator) {
 
     switch (maybe_fn->kind) {
         case AST_LVAR:
+        case AST_GVAR:
         case AST_FUNPTR:
             return astFunctionPtrCall(rettype,fname,len,argv,maybe_fn);
 
@@ -1800,6 +1823,29 @@ Ast *parseTernary(Cctrl *cc, Ast *cond) {
     return astTernary(cond, then, els, type);
 }
 
+/* C: call any expression of function or pointer-to-function type -
+ * `(f)(x)`, `get()(x)`, `t[i](x)`. The `(` is consumed; returns NULL,
+ * consuming nothing more, when `fn` is not callable */
+static Ast *parseCallValue(Cctrl *cc, Ast *fn) {
+    if (!fn || !fn->type) return NULL;
+    AstType *ft = fn->type;
+    if (ft->kind == AST_TYPE_POINTER && ft->ptr &&
+        ft->ptr->kind == AST_TYPE_FUNC) {
+        ft = ft->ptr;
+    }
+    if (ft->kind != AST_TYPE_FUNC) return NULL;
+    static const char expr_call[] = "__fnptr_expr";
+    int len = (int)sizeof(expr_call) - 1;
+    Ast *callee = fn;
+    if (fn->type != ft) {
+        callee = astUnaryOperator(ft, AST_UN_OP_DEREF, fn);
+    }
+    Ast *sig = astFunctionPtr(ft, (char *)expr_call, len, ft->params);
+    Vec *argv = parseArgv(cc,sig,')',(char *)expr_call,len);
+    parseFunctionArgumentCheck(cc,sig,argv,(char *)expr_call,len);
+    return astFunctionPtrCall(ft->rettype,(char *)expr_call,len,argv,callee);
+}
+
 Ast *parseExpr(Cctrl *cc, int prec) {
     Ast *LHS, *RHS;
     Lexeme *tok;
@@ -1828,6 +1874,17 @@ Ast *parseExpr(Cctrl *cc, int prec) {
 
         if (tokenPunctIs(tok,'.')) {
             LHS = parseGetClassField(cc,LHS);
+            continue;
+        }
+
+        if (tokenPunctIs(tok,'(') && (cc->flags & CCTRL_C_SOURCE)) {
+            /* C has no postfix cast: `(f)(x)` calls */
+            Ast *call = parseCallValue(cc, LHS);
+            if (!call) {
+                cctrlRaiseException(cc,
+                        "Called object is not a function or function pointer");
+            }
+            LHS = call;
             continue;
         }
 
@@ -2058,12 +2115,22 @@ Ast *parsePostFixExpr(Cctrl *cc) {
         return NULL;
     }
 
-    if (parseIsFunctionCall(ast)) {
+    if (parseIsFunctionCall(ast) && !(cc->flags & CCTRL_C_SOURCE)) {
         return ast;
     }
 
     while (1) {
         tok = cctrlTokenGet(cc);
+
+        if ((cc->flags & CCTRL_C_SOURCE) && tokenPunctIs(tok,'(') &&
+            ast->kind != AST_CLASS_REF)
+        {
+            Ast *call = parseCallValue(cc, ast);
+            if (call) {
+                ast = call;
+                continue;
+            }
+        }
 
         if (tokenPunctIs(tok,'.')) {
             ast = parseGetClassField(cc,ast);
@@ -2313,7 +2380,15 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                 }
                 break;
             }
-            case AST_UN_OP_DEREF:   type = operand->type->ptr; break;
+            case AST_UN_OP_DEREF:
+                if ((cc->flags & CCTRL_C_SOURCE) &&
+                    operand->type->kind == AST_TYPE_FUNC) {
+                    /* C: `*fp` is the function fp points at, which
+                     * decays straight back to fp */
+                    return operand;
+                }
+                type = operand->type->ptr;
+                break;
             case AST_UN_OP_BIT_NOT:
                 type = astIsU64(operand->type) ? ast_uint_type : ast_int_type;
                 break;

@@ -3361,6 +3361,20 @@ declarator:
             }
         }
 
+        static Lexeme fnptr_name;
+        if (tokenPunctIs(name,'(') && type != NULL &&
+            tokenPunctIs(cctrlTokenPeek(cc),'*') &&
+            cctrlTokenPeekBy(cc,1) &&
+            cctrlTokenPeekBy(cc,1)->tk_type == TK_IDENT)
+        {
+            /* `int (*g)(int) = f;` - a global function pointer */
+            char *fp_name;
+            int fp_len;
+            fnptr_name = *cctrlTokenPeekBy(cc,1);
+            type = parseFunctionPointerType(cc,&fp_name,&fp_len,type);
+            name = &fnptr_name;
+        }
+
         if (name->tk_type != TK_IDENT) {
             cctrlRaiseException(cc,"Identifier expected: got %s",lexemeToString(name));
         }
@@ -3418,14 +3432,17 @@ declarator:
              * type-checker reject it. Consume the `=`, parse just the
              * RHS, infer the type, then build the (now well-typed)
              * assignment by hand. */
-            if (type->kind == AST_TYPE_AUTO) {
+            /* A function pointer `int (*g)(int) = f;` takes the same
+             * path: the token before `=` is `)`, not the name, so the
+             * declaration cannot be re-read as an assignment */
+            if (type->kind == AST_TYPE_AUTO || name == &fnptr_name) {
                 cctrlTokenGet(cc);                  /* consume '=' */
                 Ast *rhs = parseExpr(cc,16);
                 if (!rhs || !rhs->type) {
                     cctrlRaiseException(cc,
                             "auto cannot be used without an initialiser");
                 }
-                variable->type = rhs->type;
+                if (type->kind == AST_TYPE_AUTO) variable->type = rhs->type;
                 if (rhs->kind == AST_STRING) {
                     ast_decl->declinit = rhs;
                     parseToplevelDeclEnd(cc,base);
