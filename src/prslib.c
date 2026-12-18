@@ -9,6 +9,7 @@
 #include "ast.h"
 #include "cctrl.h"
 #include "lexer.h"
+#include "parser.h"
 #include "list.h"
 #include "prsutil.h"
 #include "prslib.h"
@@ -275,6 +276,145 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
     }
 }
 
+/* Can `tok` start a type: a type name or a C tag keyword */
+int parseIsTypeStart(Cctrl *cc, Lexeme *tok) {
+    if (!tok) return 0;
+    if (tok->tk_type == TK_KEYWORD) {
+        switch (tok->i64) {
+            case KW_CLASS: case KW_UNION: case KW_ENUM: case KW_VOLATILE:
+                return 1;
+        }
+    }
+    if (tok->tk_type != TK_IDENT && tok->tk_type != TK_KEYWORD) return 0;
+    return cctrlIsKeyword(cc, tok->start, tok->len);
+}
+
+/* `struct Tag`, `struct Tag {...}` or `struct {...}` (and `union`) in a
+ * type. `kw` has been consumed. A tag that is used before it is defined
+ * becomes an incomplete class, completed when its definition arrives. */
+static AstType *parseTagType(Cctrl *cc, Lexeme *kw) {
+    int is_union = kw->i64 == KW_UNION;
+    Map *env = is_union ? cc->uniondefs : cc->clsdefs;
+    Lexeme *peek = cctrlTokenPeek(cc);
+    /* PeekBy(1) is the token after the peeked one */
+    Lexeme *after = cctrlTokenPeekBy(cc, 1);
+
+    if (peek && peek->tk_type == TK_IDENT &&
+        !tokenPunctIs(after, '{') && !tokenPunctIs(after, ':'))
+    {
+        cctrlTokenGet(cc);
+        AstType *t = mapGetLen(env, peek->start, peek->len);
+        if (!t) {
+            AoStr *tag = aoStrDupRaw(peek->start, peek->len);
+            t = astClassType(NULL, tag, 0, 0);
+            if (is_union) t->kind = AST_TYPE_UNION;
+            mapAdd(env, tag->data, t);
+        }
+        return t;
+    }
+
+    /* parseClassOrUnion reads the token before the body as the tag;
+     * an anonymous definition hands it the keyword back */
+    if (tokenPunctIs(peek, '{')) {
+        cctrlTokenRewind(cc);
+    }
+    Map *saved_env = cc->localenv;
+    AstType *t = is_union ? parseUnionDef(cc) : parseClassDef(cc, 0);
+    cc->localenv = saved_env;
+    return t;
+}
+
+/* `enum [Tag] [{ A, B = 5, C }]`. The enumerators become integer
+ * constants, the type is a 32 bit int as in C. */
+static AstType *parseEnum(Cctrl *cc) {
+    Lexeme *peek = cctrlTokenPeek(cc);
+    if (peek && peek->tk_type == TK_IDENT) {
+        cctrlTokenGet(cc);
+        peek = cctrlTokenPeek(cc);
+    }
+    if (peek && tokenPunctIs(peek, '{')) {
+        s64 value = 0;
+        cctrlTokenGet(cc);
+        while (1) {
+            Lexeme *name = cctrlTokenGet(cc);
+            if (!name) {
+                cctrlRaiseException(cc, "Unexpected end of input in enum");
+            }
+            if (tokenPunctIs(name, '}')) break;
+            if (name->tk_type != TK_IDENT) {
+                cctrlRaiseException(cc, "Expected an enumerator name got `%.*s`",
+                        name->len, name->start);
+            }
+            /* copy: the name token may be a recycled ring buffer slot */
+            char *ident = strndup(name->start, name->len);
+            int ident_len = name->len;
+            int line = name->line;
+            Lexeme *next = cctrlTokenGet(cc);
+            if (tokenPunctIs(next, '=')) {
+                Ast *init = parseExpr(cc, 16);
+                int ok = 1;
+                if (!init) {
+                    cctrlRaiseException(cc, "Expected a value for enumerator `%s`",
+                            ident);
+                }
+                value = evalIntConstExprOrErr(init, &ok);
+                if (!ok) {
+                    cctrlRaiseException(cc,
+                            "Enumerator `%s` must be a constant integer", ident);
+                }
+                next = cctrlTokenGet(cc);
+            }
+            Lexeme *le = lexemeNew(ident, ident_len);
+            le->tk_type = TK_I64;
+            le->i64 = value;
+            le->line = line;
+            le->pp_flags = 0;
+            mapRemove(cc->macro_defs, ident);
+            mapAdd(cc->macro_defs, ident, le);
+            value++;
+            if (tokenPunctIs(next, '}')) break;
+            if (!tokenPunctIs(next, ',')) {
+                cctrlRaiseException(cc, "Expected `,` or `}` in enum got `%.*s`",
+                        next->len, next->start);
+            }
+        }
+    }
+    return cctrlGetKeyWord(cc, "I32", 3);
+}
+
+/* `(T){ ... }` */
+Ast *parseCompoundLiteral(Cctrl *cc, AstType *type) {
+    (void)type;
+    cctrlRaiseException(cc, "Compound literals are not supported yet");
+    return NULL;
+}
+
+/* A type name as written in a cast or sizeof: `T`, `T *`, `T [4]`,
+ * `T (*)(args)`. */
+AstType *parseTypeName(Cctrl *cc) {
+    AstType *type = parseDeclSpec(cc);
+    Lexeme *peek = cctrlTokenPeek(cc);
+    if (tokenPunctIs(peek, '(') && tokenPunctIs(cctrlTokenPeekBy(cc, 1), '*')) {
+        int has_var_args = 0;
+        Map *saved_env = cc->localenv;
+        List *saved_locals = cc->tmp_locals;
+        cctrlTokenGet(cc);
+        cctrlTokenGet(cc);
+        while (tokenPunctIs(cctrlTokenPeek(cc), '*')) cctrlTokenGet(cc);
+        cctrlTokenExpect(cc, ')');
+        cctrlTokenExpect(cc, '(');
+        cc->localenv = cctrlCreateAstMap(cc);
+        cc->tmp_locals = NULL;
+        Vec *params = parseParams(cc, ')', &has_var_args, 0);
+        cc->localenv = saved_env;
+        cc->tmp_locals = saved_locals;
+        type = astMakeFunctionType(type, params);
+        type->has_var_args = has_var_args;
+        return type;
+    }
+    return parseArrayDimensions(cc, type);
+}
+
 /* Does not parse pointer types, only the base type */
 AstType *parseBaseDeclSpec(Cctrl *cc) {
     Lexeme *tok = cctrlTokenGet(cc);
@@ -282,6 +422,18 @@ AstType *parseBaseDeclSpec(Cctrl *cc) {
 
     if (!tok) {
         return NULL;
+    }
+
+    if (tok->tk_type == TK_KEYWORD) {
+        switch (tok->i64) {
+            case KW_CLASS:
+            case KW_UNION:
+                return parseTagType(cc, tok);
+            case KW_ENUM:
+                return parseEnum(cc);
+            case KW_VOLATILE:
+                return parseBaseDeclSpec(cc);
+        }
     }
 
     if (tok->tk_type == TK_KEYWORD || tok->tk_type == TK_IDENT) {
@@ -1511,9 +1663,8 @@ Ast *parseSizeof(Cctrl *cc) {
     if (tok == NULL) {
         cctrlRaiseException(cc, "Unexpected end of input after `sizeof`");
     }
-    if (tokenPunctIs(tok,'(') && peek &&
-        cctrlIsKeyword(cc,peek->start,peek->len)) {
-        type = parseFullType(cc);
+    if (tokenPunctIs(tok,'(') && peek && parseIsTypeStart(cc,peek)) {
+        type = parseTypeName(cc);
         cctrlTokenExpect(cc,')');
     } else {
         cctrlTokenRewind(cc);
@@ -1711,6 +1862,25 @@ Ast *parseUnaryExpr(Cctrl *cc) {
     }
 
     if (tokenPunctIs(tok,'(')) {
+        Lexeme *peek = cctrlTokenPeek(cc);
+        /* C cast: `(T)expr` - a type name in parentheses, unless the
+         * name is also a variable in scope */
+        if (peek && parseIsTypeStart(cc, peek) &&
+            !(peek->tk_type == TK_IDENT &&
+              cctrlGetVar(cc, peek->start, peek->len)))
+        {
+            AstType *type = parseTypeName(cc);
+            cctrlTokenExpect(cc,')');
+            if (tokenPunctIs(cctrlTokenPeek(cc), '{')) {
+                return parseCompoundLiteral(cc, type);
+            }
+            Ast *operand = parseUnaryExpr(cc);
+            if (!operand) {
+                cctrlRaiseException(cc, "Expected an expression after the cast to `%s`",
+                        astTypeToString(type));
+            }
+            return astCast(operand, type);
+        }
         ast = parseExpr(cc,16);
         cctrlTokenExpect(cc,')');
         return ast;

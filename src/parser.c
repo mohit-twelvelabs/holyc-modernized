@@ -306,20 +306,32 @@ List *parseClassOrUnionFields(Cctrl *cc, AoStr *name,
                 base_type = astClassType(NULL, aoStrDup(name),8,0);
             }
         } else if (tok_name->tk_type == TK_KEYWORD) { 
+            Lexeme *after = cctrlTokenPeekBy(cc, 1);
             switch (tok_name->i64) {
-                case KW_UNION: {
-                    AstType *_union = parseUnionDef(cc);
-                    _union->kind = AST_TYPE_UNION;
-                    listAppend(fields_list, clsFieldNew(_union,_union->clsname));
-                    cctrlTokenExpect(cc,';');
-                    continue;
-                }
+                case KW_UNION:
                 case KW_CLASS: {
-                    AstType *cls = parseClassDef(cc,0);
-                    listAppend(fields_list, clsFieldNew(cls,cls->clsname));
+                    if (!tokenPunctIs(after, '{')) {
+                        /* `struct Tag *field;` or `struct Tag {...} field;` */
+                        base_type = parseBaseDeclSpec(cc);
+                        break;
+                    }
+                    /* Anonymous: its fields are the enclosing class's,
+                     * unless a declarator names it: `struct {...} pos;` */
+                    AstType *agg = tok_name->i64 == KW_UNION
+                                   ? parseUnionDef(cc) : parseClassDef(cc,0);
+                    if (tok_name->i64 == KW_UNION) agg->kind = AST_TYPE_UNION;
+                    if (!tokenPunctIs(cctrlTokenPeek(cc), ';')) {
+                        base_type = agg;
+                        break;
+                    }
+                    listAppend(fields_list, clsFieldNew(agg,agg->clsname));
                     cctrlTokenExpect(cc,';');
                     continue;
                 }
+                case KW_ENUM:
+                case KW_VOLATILE:
+                    base_type = parseBaseDeclSpec(cc);
+                    break;
                 default:
                     cctrlRaiseException(cc,"Unexpected keyword: `%.*s` while parsing class %s",
                             tok_name->len,
@@ -578,6 +590,7 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
         cctrlRaiseException(cc,
                 "Unexpected end of input in class/union definition");
     }
+
     /* Provenance of the tag token, for jump-to-definition. */
     int tag_line = 0, tag_col = 0;
     u32 tag_file = 0;
@@ -628,6 +641,10 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
     }
 
     fields = parseClassOrUnionFields(cc,tag,computeSize,&class_size);
+    if (!fields && !prev) {
+        cctrlRaiseException(cc, "Expected `{` to begin the %s definition",
+                is_class ? "class" : "union");
+    }
 
     if (prev && !fields) {
         return prev;
@@ -760,6 +777,101 @@ Ast *parseVariableInitialiser(Cctrl *cc, Ast *var, s64 terminator_flags) {
     return astDecl(var,NULL);
 }
 
+/* `typedef <type> <declarator> [, <declarator>] ;` (`typedef` consumed).
+ * Declarators: `Name`, `*Name`, `Name[4]`, `(*Name)(args)`, `Name(args)` */
+void parseTypedef(Cctrl *cc) {
+    Map *saved_env = cc->localenv;
+    List *saved_locals = cc->tmp_locals;
+    cc->tmp_locals = NULL;
+
+    AstType *base = parseBaseDeclSpec(cc);
+    if (!base) {
+        cctrlRaiseException(cc, "Expected a type after `typedef`");
+    }
+
+    while (1) {
+        AstType *type = parsePointerType(cc, base);
+        Lexeme *tok = cctrlTokenGet(cc);
+        char *name = NULL;
+        int name_len = 0;
+
+        if (tokenPunctIs(tok, '(')) {
+            /* Function pointer: (*Name)(args) */
+            cc->localenv = cctrlCreateAstMap(cc);
+            type = parseFunctionPointerType(cc, &name, &name_len, type);
+            cc->localenv = saved_env;
+        } else if (tok && tok->tk_type == TK_IDENT) {
+            name = tok->start;
+            name_len = tok->len;
+            if (tokenPunctIs(cctrlTokenPeek(cc), '(')) {
+                /* Function type: Name(args) */
+                int has_var_args = 0;
+                cctrlTokenGet(cc);
+                cc->localenv = cctrlCreateAstMap(cc);
+                Vec *params = parseParams(cc, ')', &has_var_args, 0);
+                cc->localenv = saved_env;
+                type = astMakeFunctionType(type, params);
+                type->has_var_args = has_var_args;
+            } else {
+                type = parseArrayDimensions(cc, type);
+            }
+        } else if (tok && tok->tk_type == TK_KEYWORD) {
+            /* `typedef struct Foo Foo;` once Foo is known as a type, or
+             * a typedef re-declaring a builtin name: nothing to do. */
+            name = tok->start;
+            name_len = tok->len;
+        } else {
+            cctrlRaiseException(cc, "Expected a name in typedef got `%.*s`",
+                    tok ? tok->len : 0, tok ? tok->start : "");
+        }
+
+        char *key = strndup(name, name_len);
+        /* A class and a typedef of the same name are the same thing */
+        if (!(mapGetLen(cc->clsdefs, name, name_len) == type ||
+              mapGetLen(cc->uniondefs, name, name_len) == type)) {
+            mapRemove(cc->typedefs, key);
+            mapAdd(cc->typedefs, key, type);
+        }
+
+        tok = cctrlTokenGet(cc);
+        if (tokenPunctIs(tok, ',')) continue;
+        if (tokenPunctIs(tok, ';')) break;
+        cctrlRaiseException(cc, "Expected `,` or `;` after typedef got `%.*s`",
+                tok ? tok->len : 0, tok ? tok->start : "");
+    }
+    cc->localenv = saved_env;
+    cc->tmp_locals = saved_locals;
+}
+
+/* `_Static_assert(expr, "message");` (keyword consumed) */
+void parseStaticAssert(Cctrl *cc) {
+    int ok = 1;
+    cctrlTokenExpect(cc, '(');
+    Ast *cond = parseExpr(cc, 16);
+    if (!cond) cctrlRaiseException(cc, "Expected an expression in _Static_assert");
+    s64 value = evalIntConstExprOrErr(cond, &ok);
+    Lexeme *tok = cctrlTokenGet(cc);
+    Lexeme *msg = NULL;
+    if (tokenPunctIs(tok, ',')) {
+        msg = cctrlTokenGet(cc);
+        tok = cctrlTokenGet(cc);
+    }
+    if (!tokenPunctIs(tok, ')')) {
+        cctrlRaiseException(cc, "Expected `)` to close _Static_assert");
+    }
+    cctrlTokenExpect(cc, ';');
+    if (!ok) {
+        cctrlRaiseException(cc, "_Static_assert needs a constant expression");
+    }
+    if (!value) {
+        if (msg && msg->tk_type == TK_STR) {
+            cctrlRaiseException(cc, "Static assertion failed: %.*s",
+                    msg->len, msg->start);
+        }
+        cctrlRaiseException(cc, "Static assertion failed");
+    }
+}
+
 Ast *parseDecl(Cctrl *cc) {
     AstType *type;
     Lexeme *varname;
@@ -831,7 +943,7 @@ int parseValidPostControlFlowToken(Lexeme *tok) {
 static Ast *parseIfClause(Cctrl *cc, char *term_out) {
     Ast *clause;
     Lexeme *tok = cctrlTokenPeek(cc);
-    if (tok && cctrlIsKeyword(cc, tok->start, tok->len)) {
+    if (tok && parseIsTypeStart(cc, tok)) {
         AstType *type = parseDeclSpec(cc);
         Lexeme *name = cctrlTokenGet(cc);
         if (!name || name->tk_type != TK_IDENT) {
@@ -1131,7 +1243,7 @@ Ast *parseForLoopInitialiser(Cctrl *cc) {
         return NULL;
     }
 
-    if (cctrlIsKeyword(cc,tok->start,tok->len)) {
+    if (parseIsTypeStart(cc,tok)) {
         AstType *type = parseDeclSpec(cc);
         tok = cctrlTokenGet(cc);
         if (tok->tk_type != TK_IDENT) {
@@ -1744,7 +1856,7 @@ Ast *parseDeclOrStatement(Cctrl *cc) {
     if (!tok) {
         return NULL;
     }
-    if (cctrlIsKeyword(cc,tok->start,tok->len)) {
+    if (parseIsTypeStart(cc,tok)) {
         return parseDecl(cc);
     }
     return parseStatement(cc);
@@ -1802,8 +1914,28 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
             continue;
         }
 
-        if (cctrlIsKeyword(cc,tok->start,tok->len)) {
+        if (tokenKwIs(tok, KW_TYPEDEF)) {
+            cctrlTokenGet(cc);
+            parseTypedef(cc);
+            tok = cctrlTokenPeek(cc);
+            continue;
+        }
+
+        if (tokenKwIs(tok, KW_STATIC_ASSERT)) {
+            cctrlTokenGet(cc);
+            parseStaticAssert(cc);
+            tok = cctrlTokenPeek(cc);
+            continue;
+        }
+
+        if (parseIsTypeStart(cc,tok)) {
             base_type = parseBaseDeclSpec(cc);
+            /* `struct T { ... };` / `enum { A, B };` declare no variable */
+            if (tokenPunctIs(cctrlTokenPeek(cc), ';')) {
+                cctrlTokenGet(cc);
+                tok = cctrlTokenPeek(cc);
+                continue;
+            }
             while (1) {
                 next_type = parsePointerType(cc,base_type);
                 int pinned_kind;
@@ -2625,6 +2757,28 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                     cctrlTokenRewind(cc);
                     type = parseFullType(cc);
                     name = cctrlTokenGet(cc);
+                    /* C: `extern int puts(char *);` - a function
+                     * defined elsewhere, unless this file defines it */
+                    if (name->tk_type == TK_IDENT &&
+                        tokenPunctIs(cctrlTokenPeek(cc), '('))
+                    {
+                        Ast *defined = mapGetLen(cc->global_env,
+                                                 name->start, name->len);
+                        cctrlTokenGet(cc);
+                        if (defined) {
+                            /* Already known: just skip the prototype */
+                            int depth = 1;
+                            Lexeme *t;
+                            while (depth && (t = cctrlTokenGet(cc))) {
+                                if (tokenPunctIs(t,'(')) depth++;
+                                else if (tokenPunctIs(t,')')) depth--;
+                            }
+                            cctrlTokenExpect(cc,';');
+                            continue;
+                        }
+                        return parseExternFunctionProto(cc,type,
+                                name->start,name->len);
+                    }
                     if (name->tk_type != TK_IDENT) {
                         cctrlRaiseException(cc,
                             "`extern <Type>` must be followed by an "
@@ -2674,15 +2828,29 @@ Ast *parseToplevelDef(Cctrl *cc, int *is_global) {
                     is_static = 1;
                     continue;
                 
-                case KW_CLASS:
-                    parseClassDef(cc,0);
-                    cctrlTokenExpect(cc,';');
+                case KW_TYPEDEF:
+                    parseTypedef(cc);
                     continue;
 
-                case KW_UNION:
-                    parseUnionDef(cc);
-                    cctrlTokenExpect(cc,';');
+                case KW_STATIC_ASSERT:
+                    parseStaticAssert(cc);
                     continue;
+
+                case KW_VOLATILE:
+                    continue;
+
+                /* `class T {...};`, `struct T *p;`, `struct T {...} v;`,
+                 * `enum {...};`, `enum E e;` */
+                case KW_CLASS:
+                case KW_UNION:
+                case KW_ENUM:
+                    cctrlTokenRewind(cc);
+                    type = parseToplevelType(cc,&base);
+                    if (tokenPunctIs(cctrlTokenPeek(cc), ';') && type == base) {
+                        cctrlTokenGet(cc);
+                        continue;
+                    }
+                    break;
 
                 case KW_U0: 
                 case KW_BOOL:

@@ -18,4 +18,8 @@ void parseToAst(Cctrl *cc);
 Ast *parseStatement(Cctrl *cc);
 s64 evalIntConstExpr(Ast *ast);
 
+AstType *parseClassDef(Cctrl *cc, int is_intrinsic);
+AstType *parseUnionDef(Cctrl *cc);
+void parseTypedef(Cctrl *cc);
+void parseStaticAssert(Cctrl *cc);
 #endif // !PARSER_H

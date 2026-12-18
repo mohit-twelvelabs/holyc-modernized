@@ -188,6 +188,17 @@ static LexerType lexer_types[] = {
     {"union",   KW_UNION},
 
     {"static",  KW_STATIC},
+
+    /* C: `struct` is a HolyC `class` */
+    {"struct",  KW_CLASS},
+    {"typedef", KW_TYPEDEF},
+    {"enum",    KW_ENUM},
+    {"_Static_assert", KW_STATIC_ASSERT},
+    {"static_assert",  KW_STATIC_ASSERT},
+    {"__inline",   KW_INLINE},
+    {"__inline__", KW_INLINE},
+    {"__volatile__", KW_VOLATILE},
+    {"__volatile", KW_VOLATILE},
 };
 
 
@@ -822,7 +833,11 @@ static int countNumberLen(Lexer *l, char *ptr, int *isfloat, int *ishex,
     char *start = ptr;
     int seen_e = 0;
 
-    while (!isNumTerminator(*ptr)) {
+    /* `1e-5`: a sign straight after a decimal exponent belongs to it */
+    while (!isNumTerminator(*ptr) ||
+           ((*ptr == '-' || *ptr == '+') && ptr > start &&
+            (ptr[-1] == 'e' || ptr[-1] == 'E') && !*ishex &&
+            !(start[0] == '0' && (start[1] == 'x' || start[1] == 'X')))) {
         switch (*ptr) {
         case 'e':
         case 'E':
@@ -877,6 +892,11 @@ static int countNumberLen(Lexer *l, char *ptr, int *isfloat, int *ishex,
             break;
         }
         ptr++;
+    }
+
+    /* `1e-5` is a float even without a `.` */
+    if (seen_e && !*ishex) {
+        *isfloat = 1;
     }
 
     /* Floating point hex does not exist */
@@ -1099,6 +1119,11 @@ u64 lexCharConst(Lexer *l) {
     return TK_CHAR_CONST;
 }
 
+static int isOctal(char *p, int len) {
+    for (int i = 0; i < len; ++i) if (p[i] < '0' || p[i] > '7') return 0;
+    return 1;
+}
+
 int lexNumeric(Lexer *l, int _isfloat) {
     int ishex, isfloat, err, numlen;
     char *endptr;
@@ -1112,8 +1137,17 @@ int lexNumeric(Lexer *l, int _isfloat) {
         return -1;
     }
 
-    l->cur_strlen = numlen;
-    l->ptr += numlen - 1;
+    /* C suffixes: 10u 10UL 10ll 1.5f - the value is the same */
+    int suffix = 0;
+    while (start[numlen + suffix] == 'u' || start[numlen + suffix] == 'U' ||
+           start[numlen + suffix] == 'l' || start[numlen + suffix] == 'L' ||
+           (isfloat && (start[numlen + suffix] == 'f' ||
+                        start[numlen + suffix] == 'F'))) {
+        suffix++;
+    }
+
+    l->cur_strlen = numlen + suffix;
+    l->ptr += numlen + suffix - 1;
     if (isfloat) {
         l->cur_f64 = strtold(start, &endptr);
         return TK_F64;
@@ -1121,8 +1155,16 @@ int lexNumeric(Lexer *l, int _isfloat) {
         l->cur_i64 = strtoull(start, &endptr, 16);
         l->ishex = ishex;
         return TK_I64;
+    } else if (start[0] == '0' && (start[1] == 'b' || start[1] == 'B')) {
+        l->cur_i64 = strtoull(start + 2, &endptr, 2);
+        return TK_I64;
+    } else if (start[0] == '0' && numlen > 1 && isOctal(start, numlen) &&
+               !(l->flags & CCF_ASM_BLOCK)) {
+        /* C octal: 0755 */
+        l->cur_i64 = strtoull(start, &endptr, 8);
+        return TK_I64;
     } else {
-        l->cur_i64 = strtoll(start, &endptr, 10);
+        l->cur_i64 = strtoull(start, &endptr, 10);
         return TK_I64;
     }
 }
@@ -2555,7 +2597,7 @@ static void ppMessage(Lexer *l, int is_error) {
     aoStrRelease(msg);
 }
 
-Lexeme *lexToken(Map *macro_defs, Lexer *l) {
+static Lexeme *lexTokenExpanded(Map *macro_defs, Lexer *l) {
     macro_proccessor->macro_defs = macro_defs;
     ppEnsureState(l);
 
@@ -2692,6 +2734,165 @@ Lexeme *lexToken(Map *macro_defs, Lexer *l) {
         return t;
     }
     return NULL;
+}
+
+
+/* ==========================================================================
+ * C compatibility at the token level.
+ *
+ * C spells its basic types with several words (`unsigned long long int`).
+ * They are fused here into the one HolyC type they mean, so the parser
+ * only ever sees `U64`. Qualifiers that change nothing about the code a
+ * HolyC compiler generates (`const`, `restrict`, `register`, nullability
+ * annotations, ...) are dropped, as are GNU `__attribute__((...))` and
+ * `__asm__("label")` decorations on declarations.
+ * ========================================================================== */
+
+#define CT_SIGNED   (1<<0)
+#define CT_UNSIGNED (1<<1)
+#define CT_SHORT    (1<<2)
+#define CT_LONG     (1<<3)
+#define CT_LONGLONG (1<<4)
+#define CT_INT      (1<<5)
+#define CT_CHAR     (1<<6)
+#define CT_FLOAT    (1<<7)
+#define CT_DOUBLE   (1<<8)
+#define CT_VOID     (1<<9)
+#define CT_BOOL     (1<<10)
+
+static int ctWordFlag(Lexeme *t) {
+    if (t->tk_type != TK_IDENT) return 0;
+#define CT_IS(s) (t->len == (int)sizeof(s) - 1 && !memcmp(t->start, s, sizeof(s) - 1))
+    if (CT_IS("int"))      return CT_INT;
+    if (CT_IS("char"))     return CT_CHAR;
+    if (CT_IS("unsigned")) return CT_UNSIGNED;
+    if (CT_IS("signed"))   return CT_SIGNED;
+    if (CT_IS("__signed")) return CT_SIGNED;
+    if (CT_IS("__signed__")) return CT_SIGNED;
+    if (CT_IS("long"))     return CT_LONG;
+    if (CT_IS("short"))    return CT_SHORT;
+    if (CT_IS("float"))    return CT_FLOAT;
+    if (CT_IS("double"))   return CT_DOUBLE;
+    if (CT_IS("void"))     return CT_VOID;
+    if (CT_IS("_Bool"))    return CT_BOOL;
+    if (CT_IS("bool"))     return CT_BOOL;
+    return 0;
+}
+
+/* Words that are simply ignored */
+static int ctIsDropped(Lexeme *t) {
+    if (t->tk_type != TK_IDENT) return 0;
+    switch (t->len) {
+        case 5:  return CT_IS("const");
+        case 7:  return CT_IS("__const");
+        case 8:  return CT_IS("restrict") || CT_IS("register") ||
+                        CT_IS("_Noreturn") || CT_IS("_Nonnull") ||
+                        CT_IS("__unused");
+        case 9:  return CT_IS("_Nullable") || CT_IS("__nonnull") ||
+                        CT_IS("__const__") || CT_IS("__wur");
+        case 10: return CT_IS("__restrict") || CT_IS("__nullable") ||
+                        CT_IS("_Thread_local");
+        case 11: return CT_IS("__thread");
+        case 12: return CT_IS("__restrict__") || CT_IS("__extension__") ||
+                        CT_IS("_Nonnull");
+        case 13: return CT_IS("__extension__") || CT_IS("__THROW") ||
+                        CT_IS("__null_unspecified");
+        case 17: return CT_IS("_Null_unspecified");
+        default: break;
+    }
+    return CT_IS("__THROW") || CT_IS("__wur") || CT_IS("__unused") ||
+           CT_IS("__thread") || CT_IS("_Nonnull") || CT_IS("__nonnull") ||
+           CT_IS("__strong") || CT_IS("__weak") || CT_IS("__kindof") ||
+           CT_IS("__deprecated") || CT_IS("__dead2") || CT_IS("__pure2") ||
+           CT_IS("_Atomic") || CT_IS("__cdecl") || CT_IS("__stdcall");
+}
+
+/* Words followed by a parenthesised operand, both ignored */
+static int ctIsDroppedCall(Lexeme *t) {
+    if (t->tk_type != TK_IDENT) return 0;
+    return CT_IS("__attribute__") || CT_IS("__attribute") ||
+           CT_IS("__asm__") || CT_IS("__asm") || CT_IS("__declspec") ||
+           CT_IS("_Alignas") || CT_IS("alignas") ||
+           CT_IS("__has_attribute_unused") || CT_IS("__deprecated_msg") ||
+           CT_IS("__API_AVAILABLE") || CT_IS("__OSX_AVAILABLE") ||
+           CT_IS("__API_DEPRECATED") || CT_IS("__API_UNAVAILABLE") ||
+           CT_IS("__swift_name") || CT_IS("__printflike") ||
+           CT_IS("__scanflike") || CT_IS("__DARWIN_ALIAS") ||
+           CT_IS("__DARWIN_ALIAS_C") || CT_IS("__DARWIN_INODE64") ||
+           CT_IS("__DARWIN_EXTSN") || CT_IS("__DARWIN_EXTSN_C") ||
+           CT_IS("__AVAILABILITY_INTERNAL") || CT_IS("__attribute_deprecated");
+#undef CT_IS
+}
+
+static char *ctTypeName(int f, s64 *kw) {
+    if (f & CT_VOID)   { *kw = KW_U0;   return "U0"; }
+    if (f & CT_BOOL)   { *kw = KW_BOOL; return "Bool"; }
+    if (f & CT_FLOAT)  { *kw = KW_F32;  return "F32"; }
+    if (f & CT_DOUBLE) { *kw = KW_F64;  return "F64"; }
+    if (f & CT_CHAR) {
+        if (f & CT_UNSIGNED) { *kw = KW_U8; return "U8"; }
+        *kw = KW_I8;
+        return "I8";
+    }
+    if (f & CT_SHORT) {
+        if (f & CT_UNSIGNED) { *kw = KW_U16; return "U16"; }
+        *kw = KW_I16;
+        return "I16";
+    }
+    if (f & (CT_LONG | CT_LONGLONG)) {
+        if (f & CT_UNSIGNED) { *kw = KW_U64; return "U64"; }
+        *kw = KW_I64;
+        return "I64";
+    }
+    if (f & CT_UNSIGNED) { *kw = KW_U32; return "U32"; }
+    *kw = KW_I32;
+    return "I32";
+}
+
+Lexeme *lexToken(Map *macro_defs, Lexer *l) {
+    while (1) {
+        Lexeme *t = lexTokenExpanded(macro_defs, l);
+        if (!t || (l->flags & CCF_ASM_BLOCK)) return t;
+
+        if (ctIsDropped(t)) continue;
+
+        if (ctIsDroppedCall(t)) {
+            Lexeme *n = lexTokenExpanded(macro_defs, l);
+            if (n && tokenPunctIs(n, '(')) {
+                int depth = 1;
+                while (depth > 0 && (n = lexTokenExpanded(macro_defs, l))) {
+                    if (tokenPunctIs(n, '(')) depth++;
+                    else if (tokenPunctIs(n, ')')) depth--;
+                }
+            } else if (n) {
+                vecPush(l->pp_pending, n);
+            }
+            continue;
+        }
+
+        int flags = ctWordFlag(t);
+        if (!flags) return t;
+
+        /* Fuse the run of C type words */
+        Lexeme *n;
+        while ((n = lexTokenExpanded(macro_defs, l)) != NULL) {
+            if (ctIsDropped(n)) continue;
+            int f = ctWordFlag(n);
+            if (!f) {
+                vecPush(l->pp_pending, n);
+                break;
+            }
+            if (f == CT_LONG && (flags & CT_LONG)) f = CT_LONGLONG;
+            flags |= f;
+        }
+        s64 kw;
+        char *name = ctTypeName(flags, &kw);
+        t->tk_type = TK_KEYWORD;
+        t->i64 = kw;
+        t->start = name;
+        t->len = (int)strlen(name);
+        return t;
+    }
 }
 
 void lexemeFree(void *_le) {

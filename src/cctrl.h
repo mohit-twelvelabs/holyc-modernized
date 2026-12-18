@@ -90,6 +90,9 @@ typedef struct Cctrl {
     /* Union definitions */
     Map *uniondefs;
 
+    /* C `typedef` names: Map<char *, AstType *> */
+    Map *typedefs;
+
     /* Local environment for a function */
     Map *localenv;
 

@@ -304,6 +304,7 @@ Cctrl *cctrlNew(enum CliTarget target) {
     cc->global_env = mapNew(32, &map_ast_type);
     cc->clsdefs = mapNew(32, &map_asttype_type);
     cc->uniondefs = mapNew(32, &map_asttype_type);
+    cc->typedefs = mapNew(32, &map_asttype_type);
     cc->symbol_table = mapNew(32, &map_asttype_type);
     cc->asm_funcs = mapNew(32, &map_ast_type);
     cc->macro_defs = cctrlCreateLexemeMap();
@@ -1462,6 +1463,9 @@ AstType *cctrlGetKeyWord(Cctrl *cc, char *name, int len) {
         return type;
     }
     if ((type = mapGetLen(cc->uniondefs,name,len)) != NULL) {
+        return type;
+    }
+    if (cc->typedefs && (type = mapGetLen(cc->typedefs,name,len)) != NULL) {
         return type;
     }
     return NULL;

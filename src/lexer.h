@@ -158,6 +158,10 @@
 #define KW_PP_PRAGMA    92
 #define KW_PP_LINE      93
 #define KW_PP_WARNING   94
+/* C declarations */
+#define KW_TYPEDEF      95
+#define KW_ENUM         96
+#define KW_STATIC_ASSERT 97
 
 /* Compiler Flags*/
 #define CCF_MULTI_CHAR_OP     (1<<0)
