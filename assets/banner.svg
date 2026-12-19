@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="HolyC Modernized: a HolyC compiler, JIT and REPL that also speaks C">
+  <title>HolyC Modernized</title>
+  <defs>
+    <!-- the 16-colour VGA palette TempleOS was drawn in -->
+    <pattern id="dots" width="8" height="8" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="#ffffff"/>
+      <rect x="0" y="0" width="1" height="1" fill="#aaaaaa"/>
+    </pattern>
+    <style>
+      .mono { font-family: "Courier New", Courier, "DejaVu Sans Mono", monospace; }
+      @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      .cursor { animation: blink 1.1s steps(1) infinite; }
+    </style>
+  </defs>
+
+  <!-- desktop -->
+  <rect width="1280" height="420" fill="url(#dots)"/>
+
+  <!-- TempleOS-style top bar -->
+  <rect x="0" y="0" width="1280" height="28" fill="#0000aa"/>
+  <text x="14" y="19" class="mono" font-size="15" fill="#ffffff" font-weight="bold">TempleOS-inspired  ·  hcc  ·  HolyC → x86_64 / AArch64</text>
+  <text x="1266" y="19" class="mono" font-size="15" fill="#ffff55" text-anchor="end">JIT · AOT · REPL · C</text>
+
+  <!-- main window: double blue border, as TempleOS draws them -->
+  <rect x="40" y="56" width="760" height="330" fill="#ffffff" stroke="#0000aa" stroke-width="3"/>
+  <rect x="47" y="63" width="746" height="316" fill="none" stroke="#0000aa" stroke-width="2"/>
+  <rect x="47" y="63" width="746" height="26" fill="#0000aa"/>
+  <text x="60" y="82" class="mono" font-size="15" fill="#ffffff" font-weight="bold">Adam.HC</text>
+  <text x="780" y="82" class="mono" font-size="15" fill="#ffffff" text-anchor="end">[X]</text>
+
+  <!-- pixel cross -->
+  <g fill="#aa0000">
+    <rect x="94" y="122" width="16" height="96"/>
+    <rect x="70" y="146" width="64" height="16"/>
+  </g>
+  <g fill="#ff5555">
+    <rect x="98" y="126" width="4" height="88"/>
+    <rect x="74" y="150" width="56" height="4"/>
+  </g>
+
+  <text x="168" y="196" class="mono" font-size="104" font-weight="bold" fill="#0000aa">HolyC</text>
+  <text x="172" y="252" class="mono" font-size="40" font-weight="bold" fill="#aa0000" letter-spacing="10">MODERNIZED</text>
+
+  <text x="72" y="306" class="mono" font-size="19" fill="#000000">Terry A. Davis's language, compiled for today:</text>
+  <text x="72" y="332" class="mono" font-size="19" fill="#000000">a HolyC compiler, JIT and REPL that also speaks C.</text>
+  <text x="72" y="364" class="mono" font-size="16" fill="#00aa00">&gt; Build fearlessly. Run divinely.<tspan class="cursor" fill="#00aa00">█</tspan></text>
+
+  <!-- side window: code -->
+  <rect x="840" y="56" width="400" height="330" fill="#ffffff" stroke="#0000aa" stroke-width="3"/>
+  <rect x="847" y="63" width="386" height="316" fill="none" stroke="#0000aa" stroke-width="2"/>
+  <rect x="847" y="63" width="386" height="26" fill="#0000aa"/>
+  <text x="860" y="82" class="mono" font-size="15" fill="#ffffff" font-weight="bold">Hello.HC</text>
+  <g class="mono" font-size="17" xml:space="preserve">
+    <text x="866" y="124" fill="#0000aa">class <tspan fill="#000000">Person</tspan></text>
+    <text x="866" y="148" fill="#000000">{</text>
+    <text x="866" y="172" fill="#000000">  <tspan fill="#0000aa">U8</tspan> *name;</text>
+    <text x="866" y="196" fill="#000000">};</text>
+    <text x="866" y="228" fill="#0000aa">U0 <tspan fill="#000000">Greet(</tspan>Person <tspan fill="#000000">*p)</tspan></text>
+    <text x="866" y="252" fill="#000000">{</text>
+    <text x="866" y="276" fill="#000000">  <tspan fill="#aa00aa">"Hello, %s!\n"</tspan>, p-&gt;name;</text>
+    <text x="866" y="300" fill="#000000">}</text>
+    <text x="866" y="332" fill="#00aa00">// no main() needed:</text>
+    <text x="866" y="356" fill="#00aa00">// top-level code runs</text>
+  </g>
+</svg>

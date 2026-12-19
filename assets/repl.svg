@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="330" viewBox="0 0 860 330" role="img" aria-label="An hcc REPL session: define a function, call it, and see the result echoed">
+  <title>hcc -repl</title>
+  <style>
+    .mono { font-family: "Courier New", Courier, "DejaVu Sans Mono", monospace; font-size: 16px; }
+    .p { fill: #55ffff; }   /* prompt */
+    .in { fill: #ffffff; }
+    .out { fill: #ffff55; }
+    .dim { fill: #aaaaaa; }
+    .kw { fill: #55ff55; }
+    .str { fill: #ff55ff; }
+    @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+    .cursor { animation: blink 1.1s steps(1) infinite; }
+  </style>
+  <rect width="860" height="330" rx="10" fill="#000000"/>
+  <rect width="860" height="32" rx="10" fill="#0000aa"/>
+  <rect y="22" width="860" height="10" fill="#0000aa"/>
+  <circle cx="22" cy="16" r="6" fill="#ff5555"/>
+  <circle cx="42" cy="16" r="6" fill="#ffff55"/>
+  <circle cx="62" cy="16" r="6" fill="#55ff55"/>
+  <text x="430" y="21" text-anchor="middle" class="mono" fill="#ffffff" font-weight="bold">$ hcc -repl</text>
+
+  <g class="mono" xml:space="preserve">
+    <text x="20" y="64" class="dim">hcc v0.0.17-beta [aarch64-apple-darwin]</text>
+    <text x="20" y="86" class="dim">Statements run as typed; a trailing expression's value is echoed.</text>
+    <text x="20" y="118"><tspan class="p">&gt;&gt;&gt; </tspan><tspan class="kw">I64</tspan><tspan class="in"> Sq(</tspan><tspan class="kw">I64</tspan><tspan class="in"> x) { </tspan><tspan class="kw">return</tspan><tspan class="in"> x * x; }</tspan></text>
+    <text x="20" y="144"><tspan class="p">&gt;&gt;&gt; </tspan><tspan class="in">Sq(12);</tspan></text>
+    <text x="20" y="168" class="out">144</text>
+    <text x="20" y="194"><tspan class="p">&gt;&gt;&gt; </tspan><tspan class="kw">auto</tspan><tspan class="in"> v = Sq(3) + 1;</tspan></text>
+    <text x="20" y="220"><tspan class="p">&gt;&gt;&gt; </tspan><tspan class="in">v;</tspan></text>
+    <text x="20" y="244" class="out">10</text>
+    <text x="20" y="270"><tspan class="p">&gt;&gt;&gt; </tspan><tspan class="str">"God said %s\n"</tspan><tspan class="in">, </tspan><tspan class="str">"hi"</tspan><tspan class="in">;</tspan></text>
+    <text x="20" y="294" class="out">God said hi</text>
+    <text x="20" y="318"><tspan class="p">&gt;&gt;&gt; </tspan><tspan class="in cursor">█</tspan></text>
+  </g>
+</svg>
