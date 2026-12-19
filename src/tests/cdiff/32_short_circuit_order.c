@@ -31,7 +31,8 @@ int main(void) {
     printf("%d %d %d %d\n", reject(&v, "a", NULL), reject(&v, "a", &v),
            reject(NULL, "a", NULL), reject(&v, "a", &child));
     printf("%d %d %d\n", reject_eq(NULL), reject_eq(&v), reject_eq(&child));
-    printf("%d %d\n", accept_and(NULL), calls);
+    int r = accept_and(NULL); /* before reading calls: argument order is unspecified */
+    printf("%d %d\n", r, calls);
     printf("%d %d %d\n", *(n + p), 1 < p - a, (long)(a + 3 - p));
     int c0 = calls, t = 1 ? tick(1), 3 : 4, u = 0 ? 5 : (tick(1), 6);
     printf("%d %d %d\n", t, u, calls - c0);

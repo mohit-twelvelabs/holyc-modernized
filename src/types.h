@@ -22,7 +22,7 @@
  * it would cause havoc... Thus they are now just whatever C gives us*/
 
 /* Signed 8 bit integer */
-typedef char s8;
+typedef signed char s8;
 /* Unsigned 8 bit integer */
 typedef unsigned char u8;
 /* Signed 16 bit integer */

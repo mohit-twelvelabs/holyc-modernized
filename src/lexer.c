@@ -3258,13 +3258,17 @@ static int ctIsDroppedCall(Lexeme *t) {
 #undef CT_IS
 }
 
-static char *ctTypeName(int f, s64 *kw) {
+static char *ctTypeName(int f, s64 *kw, int char_unsigned) {
     if (f & CT_VOID)   { *kw = KW_U0;   return "U0"; }
     if (f & CT_BOOL)   { *kw = KW_BOOL; return "Bool"; }
     if (f & CT_FLOAT)  { *kw = KW_F32;  return "F32"; }
     if (f & CT_DOUBLE) { *kw = KW_F64;  return "F64"; }
     if (f & CT_CHAR) {
-        if (f & CT_UNSIGNED) { *kw = KW_U8; return "U8"; }
+        /* Plain `char` takes the target's signedness */
+        if ((f & CT_UNSIGNED) || (char_unsigned && !(f & CT_SIGNED))) {
+            *kw = KW_U8;
+            return "U8";
+        }
         *kw = KW_I8;
         return "I8";
     }
@@ -3394,7 +3398,9 @@ static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l) {
             flags |= f;
         }
         s64 kw;
-        char *name = ctTypeName(flags, &kw);
+        int char_unsigned = (flags & CT_CHAR) &&
+            mapGetLen(macro_defs, "__CHAR_UNSIGNED__", 17) != NULL;
+        char *name = ctTypeName(flags, &kw, char_unsigned);
         t->tk_type = TK_KEYWORD;
         t->i64 = kw;
         t->start = name;

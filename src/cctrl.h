@@ -276,6 +276,7 @@ typedef struct Cctrl {
  * record on Linux AArch64, SysV's on x86_64), which the backends build
  * at the top of any function that calls va_start. */
 int cctrlCVariadicABI(Cctrl *cc);
+int cctrlPlainCharUnsigned(Cctrl *cc);
 
 /* Instantiate a new compiler control struct */
 Cctrl *cctrlNew(enum CliTarget target);

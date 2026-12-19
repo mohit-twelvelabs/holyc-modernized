@@ -17,7 +17,9 @@ int main(void)
 {
   int a = 0, b = 0, i, k;
   for (i = 0, k = 10; i < 3; (void)a++, b += 2, i++) k--;
-  printf("%d %d %d %d\n", a, b, k, (a = 7, a + 1));
+  /* Apart: C leaves the order arguments are evaluated in unspecified */
+  int c = (a = 7, a + 1);
+  printf("%d %d %d %d\n", a, b, k, c);
   P p = { 3, 4 }, q;
   q = p; origin = q;
   U u, w; u.i = 0x01020304; w = u;

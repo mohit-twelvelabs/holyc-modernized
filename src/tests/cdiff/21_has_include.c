@@ -11,12 +11,15 @@
 #else
 #define HAVE_NONE 0
 #endif
-#if defined(__has_feature) || 1
+/* hcc always takes this branch; gcc before 14 has no __has_feature */
+#if defined(__has_feature) || defined(__HCC__)
 #if __has_feature(modules)
 #define MODS 1
 #else
 #define MODS 0
 #endif
+#else
+#define MODS 0
 #endif
 int main(void) {
     printf("std=%d none=%d modules=%d\n", HAVE_STD, HAVE_NONE, MODS);

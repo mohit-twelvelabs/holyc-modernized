@@ -13,7 +13,11 @@ typedef unsigned int id_t;
 typedef long time_t;
 #endif
 typedef unsigned long long ino_t;
+#if defined(__linux__) && defined(__x86_64__)
+typedef long blksize_t;
+#else
 typedef int blksize_t;
+#endif
 typedef long long blkcnt_t;
 typedef unsigned int useconds_t;
 #ifdef __APPLE__
@@ -22,11 +26,15 @@ typedef unsigned short mode_t;
 typedef int dev_t;
 typedef unsigned short nlink_t;
 #else
-/* glibc's; not yet checked against a Linux cc */
+/* glibc's, checked against gcc on x86_64 and AArch64 Linux */
 typedef long suseconds_t;
 typedef unsigned int mode_t;
 typedef unsigned long dev_t;
+#ifdef __x86_64__
 typedef unsigned long nlink_t;
+#else
+typedef unsigned int nlink_t;
+#endif
 #endif
 
 #endif

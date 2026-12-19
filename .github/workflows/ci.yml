@@ -71,3 +71,9 @@ jobs:
       - name: LSP tests
         if: ${{ !cancelled() }}
         run: make lsp-test
+
+      # Each C program built by the system cc and by hcc (AOT, JIT, -O)
+      # must print the same
+      - name: C differential tests
+        if: ${{ !cancelled() }}
+        run: make cdiff-test

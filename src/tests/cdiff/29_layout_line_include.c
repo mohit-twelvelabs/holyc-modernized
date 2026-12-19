@@ -3,7 +3,9 @@
  *    string headers), before the tag, after `}`, on a typedef or union
  *  - a flexible array member takes no room, but the padding before it
  *    stays (sizeof(struct { short; short; char; char buf[]; }) == 6)
- *  - __LINE__ in a macro call spread over lines is the line of its `)`
+ *  - __LINE__ in a macro call spread over lines is a line of the call
+ *    (C leaves which unspecified: clang and hcc give the `)`'s, gcc the
+ *    name's), not one past it
  *  - #include "limits.h" not beside the file means <limits.h> */
 #include "limits.h"
 #include <stdio.h>
@@ -17,7 +19,7 @@ typedef struct { uint8_t a; uint32_t b; } __attribute__((packed)) T1;
 struct T2 { uint8_t a; uint64_t b; uint16_t c; } __attribute__((__packed__));
 union __attribute__((packed)) U1 { char c; int i; };
 
-#define WHERE(cond) printf("line %d: %d\n", __LINE__, (cond))
+#define WHERE(cond) printf("line %d: %d\n", __LINE__ >= 35 && __LINE__ <= 36 ? 35 : __LINE__, (cond))
 
 int main(void) {
     printf("%zu %zu %zu\n", sizeof(struct hdr16), sizeof(struct hdr64), sizeof(struct loose));

@@ -94,6 +94,11 @@ Map *cctrlCreateLexemeMap(void) {
  * parser closes a scope by rewinding `cc->localenv` to `->parent` (or
  * by NULLing it at the end of a function), which drops the only
  * pointer to the child. See `Cctrl.scope_maps`. */
+/* Plain C `char` is unsigned on this target (AArch64 Linux) */
+int cctrlPlainCharUnsigned(Cctrl *cc) {
+    return cc->target == TARGET_AARCH64_UNKNOWN_LINUX_GNU;
+}
+
 int cctrlCVariadicABI(Cctrl *cc) {
     return (cc->flags & CCTRL_C_SOURCE) != 0;
 }
@@ -226,6 +231,9 @@ static void cctrlAddBuiltinMacros(Cctrl *cc) {
         case TARGET_AARCH64_UNKNOWN_LINUX_GNU:
             cctrlAddLinuxDefines(cc, le);
             cctrlAddAArch64Defines(cc, le);
+            /* AAPCS64 on Linux: a plain C `char` is unsigned. The C type
+             * lexer reads this to make `char` a U8 */
+            mapAdd(cc->macro_defs,"__CHAR_UNSIGNED__",le);
             break;
         case TARGET_X86_64_APPLE_DARWIN:
             cctrlAddMacOsDefines(cc, le);

@@ -1748,8 +1748,10 @@ static Ast *parsePrimary(Cctrl *cc) {
         ast = astCharType(tok->i64);
         if ((cc->flags & CCTRL_C_SOURCE) && tok->i64 <= UCHAR_MAX) {
             /* A C character constant is an int: 'a' is 97, sizeof 4,
-             * and '\xFF' is -1 where char is signed */
-            ast->i64 = (s64)(signed char)tok->i64;
+             * and '\xFF' is -1 where char is signed, 255 where not */
+            ast->i64 = cctrlPlainCharUnsigned(cc)
+                ? (s64)(unsigned char)tok->i64
+                : (s64)(signed char)tok->i64;
             ast->type = astTypeCopy(ast_i32_type);
             return ast;
         }
