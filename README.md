@@ -354,6 +354,17 @@ ark judge cjson               # cc vs hcc -jit, AOT and -O must agree
 ark baptize --judge cjson     # each C file as HolyC, judged the same
 ```
 
+`ark baptize <pkg> --into` converts a C package into a HolyC one:
+every C file baptized, judged against cc, and, only if all agree,
+written to `$ARK_HOME/holy/<name>` (or `--into=dir`) as `<name>.holy`:
+the HolyC as `Units`, the headers the C includes, the upstream licence,
+and `expect.txt`, what cc's build printed. The package is then judged
+alone against `expect.txt`, with no C file present, and a HolyC program
+uses it with `Uses("cjson.holy");`. cJSON, jsmn, tinyexpr and zlib
+convert this way. Two limits: the public headers stay C headers (hcc
+reads them in C mode), so a header-only library such as jsmn keeps its
+code in C; and a package that `Uses` another is not converted yet.
+
 Ark is also a HolyC library, for the REPL, as TempleOS's tools were
 functions called from its shell. An error is thrown back to the caller
 (`try`/`catch`) instead of ending the session:

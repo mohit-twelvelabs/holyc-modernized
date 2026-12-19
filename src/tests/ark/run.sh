@@ -98,6 +98,25 @@ check "installed binary" 0 "^4 psalms$" "$ARK_HOME/bin/genesis"
 check "uninstall" 0 "uninstalled genesis" "$ARK" uninstall genesis
 check "uninstall twice" 2 "genesis is not installed" "$ARK" uninstall genesis
 
+# The converter: psalter's C as a HolyC package, which must stand alone:
+# with the C gone it is judged against what cc printed, and a HolyC
+# program uses it
+cp -R "$FIX/psalter" "$TMP/psalter-c"
+check "baptize --into" 0 "^ok   psalter baptized
+^wrote $TMP/holy-psalter
+^ok   psalter.holy \\(5 lines of output, as expected\\)" \
+    "$ARK" baptize "$TMP/psalter-c" --into="$TMP/holy-psalter"
+rm -rf "$TMP/psalter-c" "$TMP/holy-psalter/build"
+check "holy package, alone" 0 "^ok   psalter.holy" "$ARK" judge "$TMP/holy-psalter"
+check "holy package, no C" 1 "" sh -c "find '$TMP/holy-psalter' -name '*.c' | grep ."
+mkdir -p "$TMP/vespers"
+printf 'Name("vespers");\nHolyC("Main.HC");\nUses("../holy-psalter");\n' > "$TMP/vespers/Covenant.HC"
+printf '#include "psalter.h"\n"%%s\\n", psalter_find(100)->first_line;\n' > "$TMP/vespers/Main.HC"
+check "holy package, used" 0 "^Make a joyful noise$" "$ARK" run "$TMP/vespers"
+mkdir -p "$TMP/not-ark"
+check "into: not ark's" 2 "not-ark exists, and ark did not write it" \
+    "$ARK" baptize "$FIX/psalter" --into="$TMP/not-ark"
+
 # From HolyC, in the REPL: an error is thrown back to the caller, which
 # goes on; the next call works
 printf '#include "%s"\n"first %%d\\n", ArkInfo("nowhere");\n"second %%d\\n", ArkInfo("%s");\n' \

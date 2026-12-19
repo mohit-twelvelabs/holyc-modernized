@@ -56,6 +56,7 @@ extern "c" I32 access(U8 *path, I32 mode);
 extern "c" I32 fflush(U0 *stream);
 extern "c" U8 *strstr(U8 *haystack, U8 *needle);
 extern "c" I32 getpid();
+extern "c" I32 strncmp(U8 *a, U8 *b, U64 n);
 
 #define ARK_VERSION "0.1.0"
 
@@ -862,8 +863,26 @@ U8 *ArkWorkDir(ArkCovenant *cov, U8 *kind)
   return work;
 }
 
+/* A baptized package has no C to judge it against: it carries the output
+ * cc's build gave (Expect), and must print that */
+Bool ArkJudgeExpect(ArkCovenant *cov)
+{
+  if (!cov->test) ArkDie("%s: judge needs a test program", cov->name);
+  U8 *want = cov->expect[0] == '/' ? cov->expect
+             : StrPrint(NULL, "%s/%s", cov->root, cov->expect);
+  if (!ArkExists(want)) ArkDie("%s: no %s", cov->name, want);
+  Bool quiet = ark_quiet;
+  ark_quiet = TRUE;
+  U8 *work = ArkWorkDir(cov, "judge");
+  Bool ok = ArkAgree(cov, work, ArkPlanBuild(cov), want, cov->expect_rc, "");
+  ark_quiet = quiet;
+  if (ok) "ok   %s (%d lines of output, as expected)\n", cov->name, ArkLines(want);
+  return ok;
+}
+
 Bool ArkJudgePkg(ArkCovenant *cov)
 {
+  if (cov->expect) return ArkJudgeExpect(cov);
   if (!ArkCovenantAllC(cov)) ArkDie("%s: judge needs C sources only", cov->name);
   if (!cov->test) ArkDie("%s: judge needs a test program", cov->name);
   ArkFetchPkg(cov);
@@ -884,9 +903,18 @@ Bool ArkJudgePkg(ArkCovenant *cov)
  * same way: each an object, the last (the test program) the main file.
  * A HolyC file keeps its C file's #include "..." lines, so it is
  * compiled with -I of that file's directory. */
-Bool ArkBaptizePkg(ArkCovenant *cov, Bool judge)
+Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
+                    I64 wrc, U8 *into);
+
+Bool ArkBaptizePkg(ArkCovenant *cov, Bool judge, U8 *into=NULL)
 {
   if (!ArkCovenantAllC(cov)) ArkDie("%s: baptize needs C sources", cov->name);
+  if (into) {
+    judge = TRUE;   /* only what agrees with cc is written */
+    if (cov->uses)
+      ArkDie("%s: baptize --into takes a package that uses no other", cov->name);
+    if (!cov->test) ArkDie("%s: baptize --into needs a test program", cov->name);
+  }
   ArkFetchPkg(cov);
   Bool quiet = ark_quiet;
   ark_quiet = judge;
@@ -943,7 +971,142 @@ Bool ArkBaptizePkg(ArkCovenant *cov, Bool judge)
   Bool ok = wrc >= 0 && ArkAgree(cov, work, plan, want, wrc, " (baptized)");
   ark_quiet = quiet;
   if (ok) "ok   %s baptized (%d lines of output agree)\n", cov->name, ArkLines(want);
+  if (ok && into) ok = ArkBaptizeInto(cov, srcs, plan, want, wrc, into);
   return ok;
+}
+
+/* path relative to root: "" for root itself, NULL when not under it */
+U8 *ArkUnder(U8 *path, U8 *root)
+{
+  I64 n = StrLen(root);
+  if (!StrCmp(path, root)) return "";
+  if (!strncmp(path, root, n) && path[n] == '/') return path + n + 1;
+  return NULL;
+}
+
+U0 ArkCopy(U8 *from, U8 *to)
+{
+  if (ArkSys(StrPrint(NULL, "cp %s %s", ArkQ(from), ArkQ(to))))
+    ArkDie("cannot copy %s", from);
+}
+
+/* The baptized HolyC as a package of its own, which needs no C file:
+ *   Covenant.HC       Units (the library), Test, Include, Expect
+ *   src/NN-x.HC       the HolyC, with the C macros it needs beside it
+ *   include/          the headers, laid out as in the sources
+ *   expect.txt        what cc's build printed; the package must too
+ *   LICENSE...        the upstream licence files
+ * It is judged at once, against expect.txt. */
+Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
+                    I64 wrc, U8 *into)
+{
+  U8 *mark = StrPrint(NULL, "%s/.ark-baptized", into);
+  if (ArkExists(into)) {
+    if (!ArkExists(mark))
+      ArkDie("%s exists, and ark did not write it: not touching it", into);
+    ArkSys(StrPrint(NULL, "rm -rf %s", ArkQ(into)));
+  }
+  U8 *src_dir = StrPrint(NULL, "%s/src", into);
+  U8 *inc_dir = StrPrint(NULL, "%s/include", into);
+  ArkMkDirP(src_dir);
+  ArkMkDirP(inc_dir);
+
+  /* the HolyC, each file with the C macros it keeps (x.baptize.h) */
+  U8 *units = ArkDup("");
+  PtrVec *holy = PtrVecNew();
+  for (I64 i = 0; i < plan->units->size; i++) PtrVecPush(holy, plan->units->entries[i]);
+  PtrVecPush(holy, plan->main);
+  for (I64 i = 0; i < holy->size; i++) {
+    U8 *f = holy->entries[i];
+    ArkCopy(f, src_dir);
+    U8 *side = StrPrint(NULL, "%s.baptize.h", ArkDupN(f, StrLen(f) - 3));
+    if (ArkExists(side)) ArkCopy(side, src_dir);
+    if (i < holy->size - 1)
+      units = StrPrint(NULL, "%s%ssrc/%s", units, i ? " " : "", ArkBasename(f));
+  }
+  U8 *test = StrPrint(NULL, "src/%s", ArkBasename(plan->main));
+
+  /* the headers the C includes (cc -MM says which), as they lie under
+   * the source root */
+  U8 *deps = StrPrint(NULL, "%s/deps", into);
+  for (I64 i = 0; i < csrcs->size; i++) {
+    if (ArkSys(StrPrint(NULL, "%s -MM %s%s %s >>%s 2>/dev/null", ark_cc,
+                        ArkCovenantIncludes(cov), ArkDefines(cov),
+                        ArkQ(csrcs->entries[i]), ArkQ(deps))))
+      ArkDie("%s: cc cannot list the headers of %s", cov->name, csrcs->entries[i]);
+  }
+  PtrVec *words = ArkWords(ArkReadAll(deps));
+  ArkSys(StrPrint(NULL, "rm -f %s", ArkQ(deps)));
+  U8 *hdrs = ArkDup("");
+  for (I64 i = 0; i < words->size; i++) {
+    U8 *w = words->entries[i];
+    if (!ArkEndsWith(w, ".h")) continue;
+    U8 *abs = realpath(w, NULL);
+    U8 *rel = abs ? ArkUnder(abs, cov->root) : NULL;
+    if (rel && !strstr(StrPrint(NULL, " %s ", hdrs), StrPrint(NULL, " %s ", ArkQ(rel))))
+      hdrs = StrPrint(NULL, "%s %s", hdrs, ArkQ(rel));
+  }
+  if (hdrs[0] && ArkSys(StrPrint(NULL, "cd %s && tar -cf - %s | (cd %s && tar -xf -)",
+                                 ArkQ(cov->root), hdrs, ArkQ(inc_dir))))
+    ArkDie("%s: cannot copy its headers", cov->name);
+
+  /* -I: the directories the C was compiled with, now under include/ */
+  PtrVec *dirs = ArkWords(cov->include);
+  for (I64 i = 0; i < dirs->size; i++) {
+    U8 *d = dirs->entries[i];
+    if (d[0] != '/') dirs->entries[i] = StrPrint(NULL, "%s/%s", cov->root, d);
+  }
+  if (!dirs->size) PtrVecPush(dirs, cov->root);
+  for (I64 i = 0; i < csrcs->size; i++) PtrVecPush(dirs, ArkDirname(csrcs->entries[i]));
+  U8 *incs = ArkDup("");
+  I64 outside = 0;
+  for (I64 i = 0; i < dirs->size; i++) {
+    U8 *d = dirs->entries[i];
+    U8 *rel = ArkUnder(d, cov->root);
+    U8 *inc;
+    if (rel) {
+      inc = rel[0] ? StrPrint(NULL, "include/%s", rel) : "include";
+    } else {
+      /* beside the Covenant (Mine): its headers get a directory */
+      inc = StrPrint(NULL, "include/_mine%d", outside++);
+      ArkMkDirP(StrPrint(NULL, "%s/%s", into, inc));
+      ArkSys(StrPrint(NULL, "cp %s/*.h %s/%s 2>/dev/null", ArkQ(d), ArkQ(into), inc));
+    }
+    if (!strstr(StrPrint(NULL, " %s ", incs), StrPrint(NULL, " %s ", inc)))
+      incs = StrPrint(NULL, "%s%s%s", incs, incs[0] ? " " : "", inc);
+  }
+
+  /* the licence travels with the code */
+  ArkSys(StrPrint(NULL,
+    "cd %s && for f in LICENSE* LICENCE* COPYING* UNLICENSE*; do "
+    "[ -f \"$f\" ] && cp \"$f\" %s/; done; true", ArkQ(cov->root), ArkQ(into)));
+  ArkCopy(want, StrPrint(NULL, "%s/expect.txt", into));
+
+  U8 *text = StrPrint(NULL,
+    "// %s in HolyC: its C baptized by `ark baptize --into`, and judged\n"
+    "// against cc's build first; that build printed expect.txt.\n",
+    cov->name);
+  if (cov->source)
+    text = StrPrint(NULL, "%s// From %s at %s; its licence is beside this.\n",
+                    text, cov->source, cov->pin);
+  text = StrPrint(NULL, "%sName(%s);\n", text,
+                  ArkHStr(StrPrint(NULL, "%s.holy", cov->name)));
+  if (cov->version) text = StrPrint(NULL, "%sVersion(%s);\n", text, ArkHStr(cov->version));
+  text = StrPrint(NULL, "%sAbout(%s);\n", text, ArkHStr(StrPrint(NULL, "%s, in HolyC",
+                  cov->about ? cov->about : cov->name)));
+  if (units[0]) text = StrPrint(NULL, "%sUnits(%s);\n", text, ArkHStr(units));
+  text = StrPrint(NULL, "%sTest(%s);\n", text, ArkHStr(test));
+  text = StrPrint(NULL, "%sInclude(%s);\n", text, ArkHStr(incs));
+  if (cov->defines) text = StrPrint(NULL, "%sDefines(%s);\n", text, ArkHStr(cov->defines));
+  if (cov->clibs) text = StrPrint(NULL, "%sCLibs(%s);\n", text, ArkHStr(cov->clibs));
+  if (cov->mask) text = StrPrint(NULL, "%sMask(%s);\n", text, ArkHStr(cov->mask));
+  if (cov->timeout != 20) text = StrPrint(NULL, "%sTimeout(%d);\n", text, cov->timeout);
+  text = StrPrint(NULL, "%sExpect(\"expect.txt\", %d);\n", text, wrc);
+  ArkWriteAll(StrPrint(NULL, "%s/Covenant.HC", into), text);
+  ArkWriteAll(mark, "written by ark baptize --into\n");
+
+  "wrote %s\n", into;
+  return ArkJudgePkg(ArkCovenantLoad(into));
 }
 
 /* ---- new, info, run --------------------------------------------------- */
@@ -1113,6 +1276,10 @@ U0 ArkUsage()
   "  ark baptize <pkg>... [--judge]\n"
   "                              convert its C to HolyC, a file each\n"
   "                              (and judge that as above)\n"
+  "  ark baptize <pkg>... --into[=dir]\n"
+  "                              and, if it agrees, write it as a HolyC\n"
+  "                              package, <name>.holy (default\n"
+  "                              $ARK_HOME/holy/<name>), judged alone\n"
   "\n"
   "<pkg>: a Covenant.HC, a directory holding one, a registry name, or\n"
   "<name>.holy, a package ark baptize --into wrote.\n",
@@ -1253,14 +1420,27 @@ I64 ArkCmd(I64 argc, U8 **argv)
   }
   if (!StrCmp(cmd, "judge") || !StrCmp(cmd, "baptize")) {
     Bool judge = !StrCmp(cmd, "judge");
-    Bool also_judge = FALSE;
-    for (I64 i = 2; i < argc; i++)
+    Bool also_judge = FALSE, into = FALSE;
+    U8 *into_dir = NULL;
+    for (I64 i = 2; i < argc; i++) {
       if (!StrCmp(argv[i], "--judge")) also_judge = TRUE;
+      if (!StrCmp(argv[i], "--into")) into = TRUE;
+      if (!strncmp(argv[i], "--into=", 7)) {
+        into = TRUE;
+        into_dir = argv[i] + 7;
+      }
+    }
+    if (into) also_judge = TRUE;
     I64 pass = 0, fail = 0;
     for (I64 i = 2; i < argc; i++) {
-      if (!StrCmp(argv[i], "--judge")) continue;
+      if (!strncmp(argv[i], "--", 2)) continue;
       ArkCovenant *cov = ArkCovenantLoad(argv[i]);
-      Bool ok = judge ? ArkJudgePkg(cov) : ArkBaptizePkg(cov, also_judge);
+      U8 *dest = NULL;
+      if (into) {
+        dest = into_dir ? into_dir : StrPrint(NULL, "%s/holy/%s", ark_home, cov->name);
+        if (into_dir && argc > 4) ArkDie("baptize --into=DIR: one package at a time");
+      }
+      Bool ok = judge ? ArkJudgePkg(cov) : ArkBaptizePkg(cov, also_judge, dest);
       if (ok) pass++; else fail++;
     }
     if (judge || also_judge)
@@ -1325,3 +1505,6 @@ I64 ArkBaptize(U8 *pkg, Bool judge=FALSE)
 {
   return ArkDo("baptize", pkg, judge ? "--judge" : NULL);
 }
+/* Its C as a HolyC package of its own: ArkConvert("cjson"); then
+ * Uses("cjson.holy"); */
+I64 ArkConvert(U8 *pkg)               { return ArkDo("baptize", pkg, "--into"); }
