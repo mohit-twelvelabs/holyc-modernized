@@ -317,6 +317,7 @@ Cctrl *ccMacroProcessor(Map *macro_defs) {
      * so those paths don't read uninitialised fields. */
     cc->diagnostics = NULL;
     cc->n_errors = 0;
+    cc->last_sync_tok = NULL;
     cc->current_recovery = NULL;
     return cc;
 }
@@ -363,6 +364,7 @@ Cctrl *cctrlNew(enum CliTarget target) {
     cc->token_buffer = NULL;
     cc->diagnostics = vecNew(&vec_diagnostic_type);
     cc->n_errors = 0;
+    cc->last_sync_tok = NULL;
     cc->current_recovery = NULL;
     /* main() overwrites the first two with the CLI's lists; `#link`
      * appends to all three during lexing (creating on demand). */
@@ -1166,6 +1168,7 @@ void cctrlDiagClear(Cctrl *cc) {
     if (!cc) return;
     if (cc->diagnostics) vecClear(cc->diagnostics);
     cc->n_errors = 0;
+    cc->last_sync_tok = NULL;
 }
 
 /* Empty the token ring buffer. After an errored parse the buffer can
@@ -1218,6 +1221,19 @@ void cctrlResetTokenBuffer(Cctrl *cc) {
 
 __noreturn void cctrlTerminate(Cctrl *cc) {
     /* Optionally we can not have a jump buffer */
+    if (cc->current_recovery && cc->n_errors >= CCTRL_MAX_ERRORS) {
+        /* Enough: a cascade of errors helps no one, and a recovery that
+         * cannot advance must not run on. Drain the input, so every
+         * recovery loop finds its end, and say why we stopped */
+        if (cc->n_errors == CCTRL_MAX_ERRORS) {
+            cc->n_errors++;
+            AoStr *msg = aoStrPrintf("too many errors (%d), stopping",
+                                     CCTRL_MAX_ERRORS);
+            CctrlDiagnostic *d = cctrlMakeDiag(cc, CCTRL_INFO, msg, NULL);
+            if (d) vecPush(cc->diagnostics, d);
+        }
+        while (cctrlTokenGet(cc) != NULL);
+    }
     if (cc->current_recovery) {
         /* Hand control to the nearest active recovery point. The
          * jumper resyncs tokens and resumes; the message is
@@ -1308,6 +1324,14 @@ void cctrlIce(Cctrl *cc, char *fmt, ...) {
  * at the first token the caller's loop should resume from. */
 static void cctrlSyncCommon(Cctrl *cc, int stop_at_toplevel_kw) {
     int depth = 0;
+    /* A resync that starts where the last one did would hand the parser
+     * the same tokens, which fail the same way, forever */
+    Lexeme *start = cctrlTokenPeek(cc);
+    if (start && start == cc->last_sync_tok) {
+        cctrlTokenGet(cc);
+        start = cctrlTokenPeek(cc);
+    }
+    cc->last_sync_tok = start;
     while (1) {
         Lexeme *peek = cctrlTokenPeek(cc);
         if (!peek) return;

@@ -762,6 +762,21 @@ have_field:
             }
             listAppend(fields_list,cls_field);
 
+            /* TempleOS member meta data: `I64 x format "%d" dft_val 3;`,
+             * any number of `<name> <constant>` pairs after the field.
+             * There is no class reflection at run time here, so they
+             * are parsed and checked, then dropped */
+            while (cctrlTokenPeek(cc) &&
+                   cctrlTokenPeek(cc)->tk_type == TK_IDENT) {
+                cctrlTokenGet(cc);
+                Ast *meta = parseExpr(cc, 16);
+                if (!meta) {
+                    cctrlRaiseException(cc,
+                            "Member meta data needs a value in class %s",
+                            name ? name->data : "(anonymous)");
+                }
+            }
+
             tok = cctrlTokenGet(cc);
             if (tokenPunctIs(tok, ',')) {
                 continue;

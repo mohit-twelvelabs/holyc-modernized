@@ -208,6 +208,9 @@ typedef struct Cctrl {
     /* `n_errors` counts only `CCTRL_ERROR` entries so the driver can decide
      * whether to proceed to codegen. */
     int n_errors;
+    /* Where the last error resync started: starting there again means
+     * no progress, so the next resync steps over one token first */
+    Lexeme *last_sync_tok;
 
     /* Innermost active parser recovery point. `NULL` means errors
      * are fatal. non-NULL means `cctrlRaiseException` will record the
@@ -361,6 +364,8 @@ CctrlDiagnostic *cctrlMakeDiag(Cctrl *cc,
 /* Hand off to the nearest active recovery point (longjmp) if one is set.
  * Otherwise flush queued diagnostics and exit. */
 __noreturn void cctrlTerminate(Cctrl *cc);
+/* After this many errors the parser stops reading */
+#define CCTRL_MAX_ERRORS 50
 
 /* Walk the token ring back to a token on a strictly earlier line than
  * `tok->line`, render a CCTRL_INFO message positioned there. */
