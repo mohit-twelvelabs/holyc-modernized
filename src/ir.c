@@ -3099,8 +3099,66 @@ void irLowerLabel(IrCtx *ctx, Ast *ast) {
 
 }
 
+/* One case of a switch, for the test tree: its values and its body */
+typedef struct IrSwCase { s64 lo, hi; IrBlock *body; } IrSwCase;
+
+static int irSwCaseCmp(const void *a, const void *b) {
+    s64 x = ((const IrSwCase *)a)->lo, y = ((const IrSwCase *)b)->lo;
+    return x < y ? -1 : x > y;
+}
+
+/* `cond <kind> k`, branching to `yes` or `no`. Leaves the current
+ * block sealed. */
+static void irSwTest(IrCtx *ctx, IrValue *cond, IrCmpKind kind, s64 k,
+                     IrBlock *yes, IrBlock *no)
+{
+    IrValue *c = irTmp(IR_TYPE_I8, 1);
+    IrInstr *I = irInstrNew(IR_ICMP, c, cond, irConstInt(IR_TYPE_I64, k));
+    I->extra.cmp_kind = kind;
+    irBlockAddInstr(ctx, I);
+    irBranch(ctx->cur_func, ctx->cur_block, c, yes, no);
+}
+
+/* Tests for cases [from, to) of `cs`, sorted by value, from the current
+ * block; a value none of them takes goes to `dflt`. A few are tested in
+ * turn; more are split in half on the middle case's value, so finding
+ * one of n cases takes about log2(n) tests rather than up to n - Lua's
+ * interpreter switches over 83 opcodes for every instruction it runs. */
+static void irSwTree(IrCtx *ctx, IrValue *cond, IrSwCase *cs, int from,
+                     int to, IrBlock *dflt)
+{
+    if (to - from > 4) {
+        int mid = from + (to - from) / 2;
+        IrBlock *lo = irBlockNew(), *hi = irBlockNew();
+        irSwTest(ctx, cond, IR_CMP_LT, cs[mid].lo, lo, hi);
+        irFnAddBlock(ctx->cur_func, lo);
+        ctx->cur_block = lo;
+        irSwTree(ctx, cond, cs, from, mid, dflt);
+        irFnAddBlock(ctx->cur_func, hi);
+        ctx->cur_block = hi;
+        irSwTree(ctx, cond, cs, mid, to, dflt);
+        return;
+    }
+    for (int i = from; i < to; i++) {
+        IrBlock *next = i + 1 < to ? irBlockNew() : dflt;
+        if (cs[i].lo == cs[i].hi) {
+            irSwTest(ctx, cond, IR_CMP_EQ, cs[i].lo, cs[i].body, next);
+        } else {
+            IrBlock *upper = irBlockNew();
+            irSwTest(ctx, cond, IR_CMP_GE, cs[i].lo, upper, next);
+            irFnAddBlock(ctx->cur_func, upper);
+            ctx->cur_block = upper;
+            irSwTest(ctx, cond, IR_CMP_LE, cs[i].hi, cs[i].body, next);
+        }
+        if (i + 1 < to) {
+            irFnAddBlock(ctx->cur_func, next);
+            ctx->cur_block = next;
+        }
+    }
+}
+
 void irLowerSwitch(IrCtx *ctx, Ast *ast) {
-    /* This is lowered as an if else chain as opposed to a jump table */
+    /* Tests, not a jump table: in turn, or for many cases a tree of them */
     IrValue *cond = irExpr(ctx, ast->switch_cond);
     int n = ast->cases ? (int)ast->cases->size : 0;
 
@@ -3117,8 +3175,45 @@ void irLowerSwitch(IrCtx *ctx, Ast *ast) {
 
     irPushLoopCtx(ctx, NULL, end_block);
 
+    /* The tree orders values with signed compares, which is their own
+     * order only when every case value fits the condition's width as a
+     * signed number, and for an unsigned condition sits below its sign
+     * bit. A value outside that then reads as negative, fails every
+     * case's test and reaches default, as it should. Anything else, or
+     * a handful of cases, is tested in source order. */
+    AstType *ct = ast->switch_cond ? ast->switch_cond->type : NULL;
+    /* Below about 8 cases a chain is as fast: the split's branch costs
+     * what it saves (measured, src/bench interp: 5 cases, 8% slower) */
+    int tree = n > 8 && ct && astIsIntType(ct) && ct->size > 0;
+    if (tree) {
+        int bits = ct->size >= 8 ? 63 : (int)ct->size * 8 - 1;
+        s64 top = (s64)(((u64)1 << bits) - 1);
+        s64 bottom = ct->issigned ? -top - 1 : 0;
+        for (int i = 0; tree && i < n; i++) {
+            Ast *c = (Ast *)ast->cases->entries[i];
+            if (c->case_begin > c->case_end || c->case_begin < bottom ||
+                c->case_end > top) tree = 0;
+        }
+    }
+    if (tree) {
+        IrSwCase *cs = (IrSwCase *)malloc(n * sizeof(IrSwCase));
+        for (int i = 0; i < n; i++) {
+            Ast *c = (Ast *)ast->cases->entries[i];
+            cs[i].lo = c->case_begin;
+            cs[i].hi = c->case_end;
+            cs[i].body = body_blocks[i];
+        }
+        qsort(cs, n, sizeof(IrSwCase), irSwCaseCmp);
+        /* overlapping cases: the first written wins, so keep the order */
+        for (int i = 1; i < n; i++) {
+            if (cs[i].lo <= cs[i - 1].hi) tree = 0;
+        }
+        if (tree) irSwTree(ctx, cond, cs, 0, n, default_block);
+        free(cs);
+    }
+
     /* Test chain. */
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; !tree && i < n; i++) {
         Ast *_case = (Ast *)ast->cases->entries[i];
         IrBlock *body = body_blocks[i];
         IrBlock *next_test = (i + 1 < n)

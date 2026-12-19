@@ -2056,7 +2056,8 @@ Ast *parseCaseLabel(Cctrl *cc, Lexeme *tok) {
     Ast *case_, *prev, *case_expr = NULL;
     Lexeme *peek;
     AoStr *label;
-    int begining,end;
+    /* s64: a case value may need all 64 bits */
+    s64 begining,end;
     int ok = 1;
 
     peek = cctrlTokenPeek(cc);
@@ -2093,9 +2094,9 @@ Ast *parseCaseLabel(Cctrl *cc, Lexeme *tok) {
         cctrlTokenExpect(cc,':');
         if (begining > end) {
             cctrlRewindUntilStrMatch(cc,str_lit("case"),NULL);
-            char *suggestion = mprintf("Swap the conditions around `case %d ... %d: `",end,begining);
-            cctrlRaiseExceptionFromTo(cc, suggestion, 'c', ':', " Condition is in the wrong order '%d' must be lower than '%d'",
-                    begining, end);
+            char *suggestion = mprintf("Swap the conditions around `case %lld ... %lld: `",(long long)end,(long long)begining);
+            cctrlRaiseExceptionFromTo(cc, suggestion, 'c', ':', " Condition is in the wrong order '%lld' must be lower than '%lld'",
+                    (long long)begining, (long long)end);
         }
     } else {
         cctrlTokenExpect(cc,':');
