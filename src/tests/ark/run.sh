@@ -80,6 +80,24 @@ check "bare name, registry" 0 "^name     brothers" \
 check "bare name, judge" 0 "^ok   brothers" \
     env -u ARK_REGISTRY -u ARK_HCC PATH="$TMP/pfx/bin:$PATH" ark judge brothers
 
+# The package manager: list, search, add, install, uninstall
+check "list" 0 "^cjson +[0-9.]+ +JSON parser
+^zlib " "$ARK" list
+check "search" 0 "^cjson
+^jsmn " "$ARK" search JSON
+check "search, none" 0 "no package matches 'zzz'" "$ARK" search zzz
+mkdir -p "$TMP/chapel"
+cp -R "$TMP/genesis/." "$TMP/chapel/"
+printf '#include "psalter.h"\n"%%d psalms\\n", psalter_count();\n' > "$TMP/chapel/Main.HC"
+check "add" 0 "genesis now uses psalter 1.0.0" \
+    sh -c "cd '$TMP/chapel' && '$ARK' add '$FIX/psalter'"
+check "add twice" 2 "already uses" sh -c "cd '$TMP/chapel' && '$ARK' add '$FIX/psalter'"
+check "added, runs" 0 "^4 psalms$" "$ARK" run "$TMP/chapel"
+check "install" 0 "installed $ARK_HOME/bin/genesis" "$ARK" install "$TMP/chapel"
+check "installed binary" 0 "^4 psalms$" "$ARK_HOME/bin/genesis"
+check "uninstall" 0 "uninstalled genesis" "$ARK" uninstall genesis
+check "uninstall twice" 2 "genesis is not installed" "$ARK" uninstall genesis
+
 # From HolyC, in the REPL: an error is thrown back to the caller, which
 # goes on; the next call works
 printf '#include "%s"\n"first %%d\\n", ArkInfo("nowhere");\n"second %%d\\n", ArkInfo("%s");\n' \

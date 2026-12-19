@@ -27,7 +27,12 @@
  * From the shell (the ark command, Shell.HC), or from `hcc -repl` after
  * `#include <ark/Ark.HC>`:
  *
+ *   ark list                      ArkList();
+ *   ark search <word>             ArkSearch("json");
  *   ark new <name>                ArkNew("name");
+ *   ark add <pkg>                 ArkAdd("cjson");  (the project here)
+ *   ark install <pkg>             ArkInstall("psalm");  ($ARK_HOME/bin)
+ *   ark uninstall <name>          ArkUninstall("psalm");
  *   ark info <pkg>                ArkInfo("cjson");
  *   ark fetch <pkg>               ArkFetch("cjson");
  *   ark build <pkg> [-O] [-o f]   ArkBuild("cjson");
@@ -996,13 +1001,110 @@ I64 ArkRunPkg(ArkCovenant *cov, I64 argc, U8 **argv, I64 first)
   return rc;
 }
 
+/* ---- the package manager -------------------------------------------- */
+
+/* The entries of a directory */
+PtrVec *ArkDirNames(U8 *dir)
+{
+  if (!dir || !ArkExists(dir)) return PtrVecNew();
+  U8 *tmp = StrPrint(NULL, "%s/tmp", ark_home);
+  ArkMkDirP(tmp);
+  U8 *list = StrPrint(NULL, "%s/ls-%d", tmp, getpid());
+  ArkSys(StrPrint(NULL, "ls %s >%s 2>/dev/null", ArkQ(dir), ArkQ(list)));
+  U8 *text = ArkReadAll(list);
+  ArkSys(StrPrint(NULL, "rm -f %s", ArkQ(list)));
+  return ArkWords(text);
+}
+
+Bool ArkMatches(ArkCovenant *cov, U8 *word)
+{
+  if (!word) return TRUE;
+  return strstr(cov->name, word) || (cov->about && strstr(cov->about, word));
+}
+
+U0 ArkListLine(ArkCovenant *cov)
+{
+  "%-16s %-8s %s\n", cov->name, cov->version ? cov->version : "",
+    cov->about ? cov->about : "";
+}
+
+/* Every package Ark can name, the registry's and those baptized; with a
+ * word, those whose name or About holds it */
+U0 ArkListPkgs(U8 *word)
+{
+  I64 n = 0;
+  PtrVec *names = ArkDirNames(ark_registry);
+  for (I64 i = 0; i < names->size; i++) {
+    U8 *f = StrPrint(NULL, "%s/%s/Covenant.HC", ark_registry, names->entries[i]);
+    if (!ArkExists(f)) continue;
+    ArkCovenant *cov = ArkCovenantLoad(f);
+    if (ArkMatches(cov, word)) { ArkListLine(cov); n++; }
+  }
+  U8 *holy_dir = StrPrint(NULL, "%s/holy", ark_home);
+  names = ArkDirNames(holy_dir);
+  for (I64 i = 0; i < names->size; i++) {
+    U8 *f = StrPrint(NULL, "%s/%s/Covenant.HC", holy_dir, names->entries[i]);
+    if (!ArkExists(f)) continue;
+    ArkCovenant *cov = ArkCovenantLoad(f);
+    if (ArkMatches(cov, word)) { ArkListLine(cov); n++; }
+  }
+  if (!n) {
+    if (word) "no package matches '%s'\n", word;
+    else "no packages in %s\n", ark_registry ? ark_registry : "the registry";
+  }
+}
+
+/* The project in `dir` uses pkg from now on: a line in its Covenant */
+U0 ArkAddPkg(U8 *dir, U8 *pkg)
+{
+  ArkCovenant *dep = ArkCovenantLoad(pkg);   /* it must be there */
+  ArkCovenant *cov = ArkCovenantLoad(dir);
+  PtrVec *uses = ArkWords(cov->uses);
+  for (I64 i = 0; i < uses->size; i++)
+    if (!StrCmp(uses->entries[i], pkg))
+      ArkDie("%s already uses %s", cov->name, pkg);
+  if (!StrCmp(dep->file, cov->file)) ArkDie("%s cannot use itself", cov->name);
+  U8 *text = ArkReadAll(cov->file);
+  I64 len = StrLen(text);
+  ArkWriteAll(cov->file, StrPrint(NULL, "%s%sUses(%s);\n", text,
+              len && text[len - 1] != '\n' ? "\n" : "", ArkHStr(pkg)));
+  cov->uses = cov->uses ? StrPrint(NULL, "%s %s", cov->uses, pkg) : pkg;
+  "%s now uses %s %s\n", cov->name, dep->name, dep->version ? dep->version : "";
+}
+
+/* Its program, built with -O, into $ARK_HOME/bin */
+U8 *ArkInstallPkg(ArkCovenant *cov)
+{
+  U8 *bin = StrPrint(NULL, "%s/bin", ark_home);
+  ArkMkDirP(bin);
+  U8 *out = ArkBuildPkg(cov, TRUE, StrPrint(NULL, "%s/%s", bin, cov->name));
+  "installed %s\n", out;
+  U8 *path = getenv("PATH");
+  if (!path || !strstr(path, bin))
+    "put %s on $PATH to run it as `%s`\n", bin, cov->name;
+  return out;
+}
+
+U0 ArkUninstallPkg(U8 *name)
+{
+  U8 *out = StrPrint(NULL, "%s/bin/%s", ark_home, name);
+  if (!ArkExists(out)) ArkDie("%s is not installed (no %s)", name, out);
+  ArkSys(StrPrint(NULL, "rm -f %s", ArkQ(out)));
+  "uninstalled %s\n", name;
+}
+
 /* ---- main ------------------------------------------------------------- */
 
 U0 ArkUsage()
 {
-  "ark %s - the package tool of hcc\n"
+  "ark %s - the package manager of hcc\n"
   "\n"
+  "  ark list                    every package it can name\n"
+  "  ark search <word>           those whose name or About holds it\n"
   "  ark new <name>              start a HolyC project\n"
+  "  ark add <pkg>...            the project here uses it from now on\n"
+  "  ark install <pkg>           build its program into $ARK_HOME/bin\n"
+  "  ark uninstall <name>        and take it out again\n"
   "  ark info <pkg>              show a Covenant\n"
   "  ark fetch <pkg>             fetch its source at the pinned commit\n"
   "  ark build <pkg> [-O] [-o f] compile it with hcc\n"
@@ -1012,7 +1114,8 @@ U0 ArkUsage()
   "                              convert its C to HolyC, a file each\n"
   "                              (and judge that as above)\n"
   "\n"
-  "<pkg>: a Covenant, a directory holding one, or a registry name.\n",
+  "<pkg>: a Covenant.HC, a directory holding one, a registry name, or\n"
+  "<name>.holy, a package ark baptize --into wrote.\n",
   ARK_VERSION;
 }
 
@@ -1090,9 +1193,29 @@ I64 ArkCmd(I64 argc, U8 **argv)
     "ark %s\n", ARK_VERSION;
     return 0;
   }
+  if (!StrCmp(cmd, "list") && argc == 2) {
+    ArkListPkgs(NULL);
+    return 0;
+  }
   if (argc < 3) {
     ArkUsage();
     return 2;
+  }
+  if (!StrCmp(cmd, "search")) {
+    ArkListPkgs(argv[2]);
+    return 0;
+  }
+  if (!StrCmp(cmd, "add")) {
+    for (I64 i = 2; i < argc; i++) ArkAddPkg(".", argv[i]);
+    return 0;
+  }
+  if (!StrCmp(cmd, "install")) {
+    ArkInstallPkg(ArkCovenantLoad(argv[2]));
+    return 0;
+  }
+  if (!StrCmp(cmd, "uninstall")) {
+    ArkUninstallPkg(argv[2]);
+    return 0;
   }
 
   if (!StrCmp(cmd, "new")) {
@@ -1193,6 +1316,11 @@ I64 ArkFetch(U8 *pkg)                 { return ArkDo("fetch", pkg); }
 I64 ArkBuild(U8 *pkg, Bool opt=FALSE) { return ArkDo("build", pkg, opt ? "-O" : NULL); }
 I64 ArkRun(U8 *pkg)                   { return ArkDo("run", pkg); }
 I64 ArkJudge(U8 *pkg)                 { return ArkDo("judge", pkg); }
+I64 ArkList()                         { return ArkDo("list"); }
+I64 ArkSearch(U8 *word)               { return ArkDo("search", word); }
+I64 ArkAdd(U8 *pkg)                   { return ArkDo("add", pkg); }
+I64 ArkInstall(U8 *pkg)               { return ArkDo("install", pkg); }
+I64 ArkUninstall(U8 *name)            { return ArkDo("uninstall", name); }
 I64 ArkBaptize(U8 *pkg, Bool judge=FALSE)
 {
   return ArkDo("baptize", pkg, judge ? "--judge" : NULL);

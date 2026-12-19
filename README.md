@@ -343,7 +343,11 @@ HolyC file, as TempleOS builds a program. Under `-jit` the objects are
 loaded as one shared library. zlib's 15 files build this way.
 
 ```
+ark list                      # every package: name, version, about
+ark search json               # those that mention json
 ark new psalm                 # psalm/Covenant.HC and psalm/Main.HC
+cd psalm && ark add cjson     # Uses("cjson"); goes into its Covenant
+ark install psalm             # built -O into $ARK_HOME/bin
 ark run psalm -- a b          # under hcc -jit
 ark build psalm -O            # psalm/build/psalm
 ark judge cjson               # cc vs hcc -jit, AOT and -O must agree
