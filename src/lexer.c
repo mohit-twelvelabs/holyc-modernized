@@ -6,6 +6,11 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <assert.h>
+#include <limits.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include "aostr.h"
 #include "ast.h"
@@ -1248,6 +1253,163 @@ int lexNumeric(Lexer *l, int _isfloat) {
     }
 }
 
+/* This hcc's own path, to run a `#exe` block with */
+static char *lexSelfPath(void) {
+    static char path[PATH_MAX];
+    if (path[0]) return path;
+#ifdef __APPLE__
+    char raw[PATH_MAX];
+    uint32_t size = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &size) != 0) return NULL;
+    if (!realpath(raw, path)) return NULL;
+#else
+    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0) return NULL;
+    path[n] = '\0';
+#endif
+    return path;
+}
+
+/* `'...'` for the shell */
+static void lexShellQuote(AoStr *out, const char *s) {
+    aoStrPutChar(out, '\'');
+    for (; *s; s++) {
+        if (*s == '\'') aoStrCat(out, "'\\''");
+        else aoStrPutChar(out, *s);
+    }
+    aoStrPutChar(out, '\'');
+}
+
+/* The text of a `{ ... }` block from l->ptr, braces in strings, character
+ * constants and comments not counted. l->ptr ends past the `}`. */
+static AoStr *lexTakeBracedBlock(Lexer *l) {
+    while (*l->ptr == ' ' || *l->ptr == '\t' || *l->ptr == '\n' ||
+           *l->ptr == '\r') {
+        if (*l->ptr == '\n') l->lineno++;
+        l->ptr++;
+    }
+    if (*l->ptr != '{') lexRaise(l, "`#exe` needs a `{` block");
+    char *start = ++l->ptr;
+    int depth = 1;
+    while (*l->ptr && depth > 0) {
+        char c = *l->ptr;
+        if (c == '"' || c == '\'') {
+            l->ptr++;
+            while (*l->ptr && *l->ptr != c) {
+                if (*l->ptr == '\\' && l->ptr[1]) l->ptr++;
+                if (*l->ptr == '\n') l->lineno++;
+                l->ptr++;
+            }
+        } else if (c == '/' && l->ptr[1] == '/') {
+            while (*l->ptr && *l->ptr != '\n') l->ptr++;
+            continue;
+        } else if (c == '/' && l->ptr[1] == '*') {
+            l->ptr += 2;
+            while (*l->ptr && !(*l->ptr == '*' && l->ptr[1] == '/')) {
+                if (*l->ptr == '\n') l->lineno++;
+                l->ptr++;
+            }
+            if (*l->ptr) l->ptr++;
+        } else if (c == '{') {
+            depth++;
+        } else if (c == '}') {
+            depth--;
+        } else if (c == '\n') {
+            l->lineno++;
+        }
+        if (*l->ptr) l->ptr++;
+    }
+    if (depth != 0) lexRaise(l, "`#exe` block has no closing `}`");
+    return aoStrDupRaw(start, (l->ptr - 1) - start);
+}
+
+/* TempleOS `#exe { ... }`: run the block now, as a program of its own
+ * under the JIT, and compile what it StreamPrint()s in its place. Its
+ * other output goes to stderr, as compile time messages. The block sees
+ * the standard library, not what this file defined before it. */
+int lex_exe_enabled = 1;
+
+static void lexRunExeBlock(Lexer *l) {
+    /* A block that failed: error recovery can lex it again, and running
+     * it again would only repeat its errors */
+    static AoStr *failed = NULL;
+    AoStr *body = lexTakeBracedBlock(l);
+    /* In a branch #if leaves out: skipped, never run */
+    if ((l->flags & CCF_PERMISSIVE) || !lex_exe_enabled) return;
+    if (failed && failed->len == body->len &&
+        !memcmp(failed->data, body->data, body->len)) {
+        lexRaise(l, "`#exe` block failed");
+    }
+    char *self = lexSelfPath();
+    if (!self) lexRaise(l, "`#exe`: cannot find this hcc to run the block");
+
+    const char *depth_env = getenv("HCC_EXE_DEPTH");
+    int depth = depth_env ? atoi(depth_env) : 0;
+    if (depth >= 8) lexRaise(l, "`#exe` blocks nested more than 8 deep");
+
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char src_path[PATH_MAX], out_path[PATH_MAX];
+    snprintf(src_path, sizeof(src_path), "%s/hcc-exe-XXXXXX", tmp);
+    snprintf(out_path, sizeof(out_path), "%s/hcc-exe-out-XXXXXX", tmp);
+    int src_fd = mkstemp(src_path);
+    int out_fd = mkstemp(out_path);
+    if (src_fd < 0 || out_fd < 0) lexRaise(l, "`#exe`: no temporary file");
+    close(out_fd);
+    if (write(src_fd, body->data, body->len) != (ssize_t)body->len ||
+        write(src_fd, "\n", 1) != 1) {
+        close(src_fd);
+        lexRaise(l, "`#exe`: cannot write the block");
+    }
+    close(src_fd);
+    /* hcc picks the language by extension */
+    char hc_path[PATH_MAX + 4];
+    snprintf(hc_path, sizeof(hc_path), "%s.HC", src_path);
+    rename(src_path, hc_path);
+
+    AoStr *cmd = aoStrNew();
+    aoStrCatFmt(cmd, "HCC_EXE_STREAM=1 HCC_EXE_DEPTH=%i ", depth + 1);
+    lexShellQuote(cmd, self);
+    if (l->cc && l->cc->install_dir) {
+        aoStrCat(cmd, " ");
+        AoStr *opt = aoStrPrintf("--install-dir=%s", l->cc->install_dir);
+        lexShellQuote(cmd, opt->data);
+    }
+    aoStrCat(cmd, " -jit ");
+    lexShellQuote(cmd, hc_path);
+    aoStrCat(cmd, " 3>");
+    lexShellQuote(cmd, out_path);
+    aoStrCat(cmd, " 1>&2");
+
+    fflush(stdout);
+    int status = system(cmd->data);
+    unlink(hc_path);
+
+    FILE *fp = fopen(out_path, "rb");
+    char *text = NULL;
+    long len = 0;
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        len = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        text = (char *)malloc(len + 1);
+        if (len > 0 && fread(text, 1, len, fp) != (size_t)len) len = 0;
+        text[len] = '\0';
+        fclose(fp);
+    }
+    unlink(out_path);
+    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        failed = body;
+        lexRaise(l, "`#exe` block failed (exit %d)",
+                 WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+    if (text && len > 0) {
+        lexPushString(l, "<#exe>", text, len);
+    } else {
+        free(text);
+    }
+}
+
 LexerType *lexPreProcDirective(Lexer *l) {
     Lexeme le;
     if (!lex(l,&le)) return 0;
@@ -1261,6 +1423,11 @@ LexerType *lexPreProcDirective(Lexer *l) {
         (le.len == 6  && !memcmp(le.start, str_lit("assert"))))
     {
         while (*l->ptr != '\0' && *l->ptr != '\n') l->ptr++;
+        return NULL;
+    }
+
+    if (le.len == 3 && !memcmp(le.start, "exe", 3)) {
+        lexRunExeBlock(l);
         return NULL;
     }
 

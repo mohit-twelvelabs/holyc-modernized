@@ -786,6 +786,7 @@ public extern "c" I32 chdir(U8 *path);
 
 public U8 *FileRead(U8 *path, I64 *_size = NULL);
 public Bool FileWrite(U8 *filename, U8 *buf, I64 size, I64 flags = O_CREAT | O_RDWR);
+public U0 StreamPrint(U8 *fmt, ...);
 public I32 Cd(U8 *path);
 
 #define DT_UNKNOWN 0  /* Type not determined */

@@ -2252,6 +2252,7 @@ static void lspInitialize(Json *id) {
 }
 
 int lspRun(CliArgs *args) {
+    lex_exe_enabled = 0; /* never run `#exe` code while editing */
     LspCtx lsp_ctx = {0};
     LspCtx *ctx = &lsp_ctx;
     ctx->log_on = getenv("HCC_LSP_LOG") != NULL;

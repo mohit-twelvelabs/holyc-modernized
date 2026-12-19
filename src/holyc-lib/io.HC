@@ -208,6 +208,20 @@ public U8 *FileRead(U8 *path, I64 *_size=NULL)
   return s;
 }
 
+/* TempleOS: text a `#exe {}` block hands back to the compiler, to be
+ * compiled in the block's place. hcc runs the block as its own program
+ * with the text going to file descriptor 3; anywhere else it prints. */
+public U0 StreamPrint(U8 *fmt, ...)
+{
+  U8 *s = StrPrintJoin(NULL, fmt, argc, argv);
+  if (getenv("HCC_EXE_STREAM")) {
+    write(3, s, StrLen(s));
+  } else {
+    "%s", s;
+  }
+  Free(s);
+}
+
 public Bool FileWrite(U8 *filename, U8 *buf, I64 size,
     I64 flags=O_CREAT|O_RDWR)
 {
