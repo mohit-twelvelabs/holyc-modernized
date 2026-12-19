@@ -45,6 +45,7 @@ enum CliArgType {
     CLI_MEM_STATS,
     CLI_NO_INLINE,
     CLI_NO_REG_PROMOTE,
+    CLI_NO_REG_SHARE,
     CLI_OPTIMISE,
     CLI_OUTPUT_FILENAME,
     CLI_PRINT_AST,
@@ -97,6 +98,7 @@ typedef struct CliArgs {
     int memsafe;
     int no_inline;
     int no_reg_promote;
+    int no_reg_share;
     int optimise;
     int repl;
     int assemble;

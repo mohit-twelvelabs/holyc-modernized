@@ -256,5 +256,8 @@ void irCollectCallArgValues(IrFunction *fn, Set *out);
  * contains an `asm { }` block, or under -fno-reg-promote. */
 void irOptPromoteToRegs(IrFunction *fn);
 void irRegPromoteSetEnabled(int enabled);
+/* Under -O: promoted locals whose lives never overlap may share a
+ * register. -fno-reg-share turns it off. */
+void irRegShareSetEnabled(int enabled);
 
 #endif

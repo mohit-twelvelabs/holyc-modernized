@@ -510,6 +510,7 @@ int main(int argc, char **argv) {
 
     irInlineSetEnabled(!args.no_inline && (cc->flags & CCTRL_OPTIMISE));
     irRegPromoteSetEnabled(!args.no_reg_promote);
+    irRegShareSetEnabled(args.optimise && !args.no_reg_share);
     irOptSetDevirtualise(args.optimise);
 
     /* Exactly one of the two is always defined; `#ifjit` / `#ifaot`

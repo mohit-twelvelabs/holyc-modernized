@@ -24,6 +24,11 @@ static IrRegPool *g_reg_pool = NULL;
  * need it and neither owns the other. */
 static int g_no_reg_promote = 0;
 
+static int g_reg_share = 0;
+void irRegShareSetEnabled(int enabled) {
+    g_reg_share = enabled;
+}
+
 void irRegPromoteSetEnabled(int enabled) {
     g_no_reg_promote = !enabled;
 }
@@ -848,6 +853,197 @@ static int irCallIsSetjmp(IrInstr *I) {
            !strcmp(name, "sigsetjmp") || !strcmp(name, "__sigsetjmp");
 }
 
+/* ---- sharing a register between promoted locals --------------------
+ *
+ * Two candidates may live in one register when neither is ever written
+ * while the other still holds a value somebody will read - when they
+ * do not INTERFERE. The test is the standard one, over the liveness
+ * below: walking each block backwards from its live-out set, the value
+ * an instruction defines interferes with every candidate live just
+ * after it. Three refinements, each erring towards "interferes":
+ *
+ *   - a def interferes even when nothing reads it afterwards. The
+ *     instruction still writes the register (IRCG_DST_DEAD skips only
+ *     some of them), and a dead write must not land on a live value;
+ *   - a def interferes with its own instruction's operands, live
+ *     afterwards or not. The backend may write the destination before
+ *     it has read every operand - a two-instruction sequence that moves
+ *     one operand into the destination and then combines the other -
+ *     and an operand sharing that register would be overwritten first;
+ *   - the candidates live on entry to the function interfere with
+ *     each other. Their values arrive without an instruction that
+ *     defines them - the prologue fills a parameter's home, and a
+ *     local some path never wrote is read as whatever was there - so
+ *     the walk never places a def between them. Every parameter is
+ *     among them: the lowering copies each into its local at the top
+ *     of the entry block, which reads it there. Any def made later,
+ *     while one of them is live, is caught by the walk like any
+ *     other.
+ *
+ * Phis define temporaries only, never a candidate, and read their
+ * operands on the incoming edges, which the liveness already credits
+ * to the predecessors' live-out sets. */
+typedef struct IrPromoShare {
+    int n;          /* candidates */
+    u64 *edges;     /* n x n bit matrix: i interferes with j */
+} IrPromoShare;
+
+typedef struct IrPromoOwners {
+    int *who;       /* candidate indexes holding this register */
+    int n, cap;
+} IrPromoOwners;
+
+static int irPromoInterferes(IrPromoShare *sh, int i, int j) {
+    u64 bit = (u64)i * (u64)sh->n + (u64)j;
+    return (sh->edges[bit >> 6] >> (bit & 63)) & 1;
+}
+
+static void irPromoEdge(IrPromoShare *sh, int i, int j) {
+    if (i == j) return;
+    u64 a = (u64)i * (u64)sh->n + (u64)j;
+    u64 b = (u64)j * (u64)sh->n + (u64)i;
+    sh->edges[a >> 6] |= (u64)1 << (a & 63);
+    sh->edges[b >> 6] |= (u64)1 << (b & 63);
+}
+
+/* Candidate index of tracked value id `k`, or -1. */
+static int irPromoIndexOf(Map *index, void *k) {
+    if (!mapHas(index, k)) return -1;
+    return (int)(u64)mapGet(index, k) - 1;
+}
+
+static void irPromoInterference(IrFunction *fn, IrLiveness *lv,
+                                IrPromoCand *cands, u64 n,
+                                IrPromoShare *sh)
+{
+    sh->n = (int)n;
+    u64 words = ((u64)n * n + 63) / 64 + 1;
+    sh->edges = calloc(words, sizeof(u64));
+    /* id -> index + 1, so that 0 can mean "not a candidate" */
+    Map *index = mapNew(32, &map_uint_to_uint_type);
+    for (u64 i = 0; i < n; ++i) {
+        mapAdd(index, (void *)(u64)irVarId(cands[i].val),
+               (void *)(u64)(i + 1));
+    }
+    u64 lwords = (n + 63) / 64 + 1;
+    u64 *live = calloc(lwords, sizeof(u64));
+    int *reads = NULL;
+    int n_reads = 0, cap_reads = 0;
+
+    listForEach(fn->blocks) {
+        IrBlock *bb = (IrBlock *)it->value;
+        memset(live, 0, lwords * sizeof(u64));
+        Set *out = (Set *)mapGetInt(lv->out, bb->id);
+        if (out) {
+            SetIter oit;
+            setIterInit(out, &oit);
+            while (setIterNext(&oit)) {
+                int c = irPromoIndexOf(index, oit.value);
+                if (c >= 0) live[c >> 6] |= (u64)1 << (c & 63);
+            }
+        }
+        for (List *p = bb->instructions->prev; p != bb->instructions;
+             p = p->prev)
+        {
+            IrInstr *I = (IrInstr *)p->value;
+            if (I->op == IR_NOP) continue;
+            n_reads = 0;
+            if (I->op != IR_PHI) {
+                Set *rs = setNew(8, &set_uint_type);
+                irLiveForEachRead(I, rs);
+                SetIter rit;
+                setIterInit(rs, &rit);
+                while (setIterNext(&rit)) {
+                    int c = irPromoIndexOf(index, rit.value);
+                    if (c < 0) continue;
+                    if (n_reads == cap_reads) {
+                        cap_reads = cap_reads ? cap_reads * 2 : 8;
+                        reads = realloc(reads, cap_reads * sizeof(int));
+                    }
+                    reads[n_reads++] = c;
+                }
+                setRelease(rs);
+            }
+            if (irLiveInstrDefines(I) && irLiveTracked(I->dst)) {
+                int d = irPromoIndexOf(index,
+                                       (void *)(u64)irVarId(I->dst));
+                if (d >= 0) {
+                    for (u64 w = 0; w < lwords; ++w) {
+                        u64 bits = live[w];
+                        while (bits) {
+                            int b = __builtin_ctzll(bits);
+                            bits &= bits - 1;
+                            irPromoEdge(sh, d, (int)(w * 64 + b));
+                        }
+                    }
+                    for (int k = 0; k < n_reads; ++k)
+                        irPromoEdge(sh, d, reads[k]);
+                    live[d >> 6] &= ~((u64)1 << (d & 63));
+                }
+            }
+            for (int k = 0; k < n_reads; ++k)
+                live[reads[k] >> 6] |= (u64)1 << (reads[k] & 63);
+        }
+    }
+
+    /* Live on entry to the function. */
+    IrBlock *entry = fn->blocks->next != fn->blocks
+                   ? (IrBlock *)fn->blocks->next->value : NULL;
+    Set *in = entry ? (Set *)mapGetInt(lv->in, entry->id) : NULL;
+    u8 *at_entry = calloc(n + 1, 1);
+    if (in) {
+        SetIter iit;
+        setIterInit(in, &iit);
+        while (setIterNext(&iit)) {
+            int c = irPromoIndexOf(index, iit.value);
+            if (c >= 0) at_entry[c] = 1;
+        }
+    }
+    for (u64 a = 0; a < n; ++a) {
+        if (!at_entry[a]) continue;
+        for (u64 b = a + 1; b < n; ++b)
+            if (at_entry[b]) irPromoEdge(sh, (int)a, (int)b);
+    }
+    free(at_entry);
+    free(reads);
+    free(live);
+    mapRelease(index);
+}
+
+static void irPromoShareRelease(IrPromoShare *sh) {
+    free(sh->edges);
+}
+
+/* May candidate `i` join the holders of a register? With sharing off
+ * (no matrix) only an empty register will do. */
+static int irPromoMayJoin(IrPromoShare *sh, IrPromoOwners *o, int i) {
+    if (o->n == 0) return 1;
+    if (!sh->edges) return 0;
+    for (int k = 0; k < o->n; ++k) {
+        int j = o->who[k];
+        if (irPromoInterferes(sh, i, j)) return 0;
+    }
+    return 1;
+}
+
+static void irPromoOwnersAdd(IrPromoOwners *o, int i) {
+    if (o->n == o->cap) {
+        o->cap = o->cap ? o->cap * 2 : 4;
+        o->who = realloc(o->who, o->cap * sizeof(int));
+    }
+    o->who[o->n++] = i;
+}
+
+/* Position of register `r` among the registers of its own class (int
+ * or float) in `from` - for HCC_REG_STRESS. */
+static int irPromoClassIndex(Vec *from, int r) {
+    int fl = irPromoRegIsFloat((AoStr *)from->entries[r]);
+    int k = 0;
+    for (int q = 0; q < r; ++q)
+        if (irPromoRegIsFloat((AoStr *)from->entries[q]) == fl) k++;
+    return k;
+}
+
 void irOptPromoteToRegs(IrFunction *fn) {
     if (g_no_reg_promote) return;
     IrRegPool *pool = irRegPoolGet();
@@ -997,10 +1193,15 @@ void irOptPromoteToRegs(IrFunction *fn) {
     /* Which candidates outlive a call decides both the pool they draw
      * from and whether the floor applies at all. */
     Set *crossers = setNew(16, &set_uint_type);
-    if (irFnHasCalls(fn)) {
+    IrPromoShare share = {0};
+    if (irFnHasCalls(fn) || g_reg_share) {
         IrLiveness lv;
         irLivenessCompute(fn, &lv);
-        irCollectCallCrossers(fn, &lv, crossers);
+        if (irFnHasCalls(fn)) irCollectCallCrossers(fn, &lv, crossers);
+        /* The matrix is n*n bits: past a few thousand candidates (8 MiB
+         * at the cap) each value keeps a register of its own instead. */
+        if (g_reg_share && n <= 8192)
+            irPromoInterference(fn, &lv, cands, n, &share);
         irLivenessRelease(&lv);
     }
 
@@ -1041,10 +1242,33 @@ void irOptPromoteToRegs(IrFunction *fn) {
             }
         }
     }
-    /* A register goes to one candidate for the whole function. */
-    u8 *free_taken = pool->leaf_free_regs
-                   ? calloc(pool->leaf_free_regs->size + 1, 1) : NULL;
-    u8 *saved_taken = calloc(pool->callee_saved_regs->size + 1, 1);
+    /* Who holds each register. Without sharing a register goes to one
+     * candidate for the whole function; with it, to any number whose
+     * lives never overlap (irPromoMayJoin). */
+    u64 n_free = pool->leaf_free_regs ? pool->leaf_free_regs->size : 0;
+    IrPromoOwners *free_owners = calloc(n_free + 1, sizeof(IrPromoOwners));
+    IrPromoOwners *saved_owners =
+        calloc(pool->callee_saved_regs->size + 1, sizeof(IrPromoOwners));
+    /* Registers the source pinned by hand, asked once, before any
+     * promotion: afterwards a promoted value's own pinned_reg reads
+     * exactly like a hand pin, and would keep every later candidate
+     * out of a register it could share. */
+    u8 *free_hand = calloc(n_free + 1, 1);
+    u8 *saved_hand = calloc(pool->callee_saved_regs->size + 1, 1);
+    for (u64 r = 0; r < n_free; ++r)
+        free_hand[r] = (u8)irRegIsHandPinned(fn,
+                (AoStr *)pool->leaf_free_regs->entries[r]);
+    for (u64 r = 0; r < pool->callee_saved_regs->size; ++r)
+        saved_hand[r] = (u8)irRegIsHandPinned(fn,
+                (AoStr *)pool->callee_saved_regs->entries[r]);
+    /* HCC_REG_STRESS=N: offer promotion only the first N registers of
+     * each class in each pool, so sharing has to happen in programs
+     * too small to need it. For testing the allocator, nothing else. */
+    int stress = 0;
+    {
+        const char *e = getenv("HCC_REG_STRESS");
+        if (e && *e) stress = atoi(e);
+    }
     for (u64 i = 0; i < n; ++i) {
         /* A value that never crosses a call costs nothing to keep in a
          * caller-saved register - no save, no restore - so the floor,
@@ -1067,7 +1291,8 @@ void irOptPromoteToRegs(IrFunction *fn) {
 
         AoStr *chosen = NULL;
         Vec *from = use_free ? pool->leaf_free_regs : pool->callee_saved_regs;
-        u8 *taken = use_free ? free_taken : saved_taken;
+        IrPromoOwners *owners = use_free ? free_owners : saved_owners;
+        u8 *hand = use_free ? free_hand : saved_hand;
         /* Where it is passed or returned first, so that move goes. */
         int hint_r = -1;
         for (u64 r = 0; hint && r < from->size; ++r) {
@@ -1076,12 +1301,17 @@ void irOptPromoteToRegs(IrFunction *fn) {
                 break;
             }
         }
+        int seen_class = 0;
         for (int step = -1; step < (int)from->size; ++step) {
             int r = step < 0 ? hint_r : step;
-            if (r < 0 || (step >= 0 && r == hint_r) || taken[r]) continue;
+            if (r < 0 || (step >= 0 && r == hint_r)) continue;
             AoStr *cand = (AoStr *)from->entries[r];
             if (irPromoRegIsFloat(cand) != cands[i].is_float) continue;
-            if (irRegIsHandPinned(fn, cand)) continue;
+            if (stress && step >= 0 && ++seen_class > stress) break;
+            if (stress && step < 0 && irPromoClassIndex(from, r) >= stress)
+                continue;
+            if (!irPromoMayJoin(&share, &owners[r], (int)i)) continue;
+            if (hand[r]) continue;
             if (irRegIsAbiArg(pool, cand)) {
                 if (is_call_arg && !irRegNameEq(cand, arg_home)) continue;
                 /* Only the leaf list holds ABI registers. */
@@ -1092,14 +1322,20 @@ void irOptPromoteToRegs(IrFunction *fn) {
                                       span_first, span_last)) continue;
             }
             chosen = cand;
-            taken[r] = 1;
+            irPromoOwnersAdd(&owners[r], (int)i);
             break;
         }
         if (!chosen) continue;  /* pool exhausted; this one keeps its slot */
         cands[i].val->pinned_reg = chosen;
     }
-    free(free_taken);
-    free(saved_taken);
+    for (u64 r = 0; r < n_free; ++r) free(free_owners[r].who);
+    for (u64 r = 0; r < pool->callee_saved_regs->size; ++r)
+        free(saved_owners[r].who);
+    free(free_owners);
+    free(saved_owners);
+    free(free_hand);
+    free(saved_hand);
+    irPromoShareRelease(&share);
     free(held);
     free(pins);
     irReleaseEntrySpans(spans);

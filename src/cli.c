@@ -132,6 +132,7 @@ static CliParser parsers[] = {
     {str_lit("--terry"),    0, CLI_TERRY, "--terry", "Information about Terry A. Davis", &cliParseNop},
     {str_lit("-O"), 0, CLI_OPTIMISE, "-O", "Optimise harder. Turns indirect calls whose target is known into direct calls, and forwards stores through locals whose address does not escape", &cliParseNop},
     {str_lit("-fno-reg-promote"), 0, CLI_NO_REG_PROMOTE, "-fno-reg-promote", "Keep every local and parameter in a stack slot. A debugging escape hatch", &cliParseNop},
+    {str_lit("-fno-reg-share"), 0, CLI_NO_REG_SHARE, "-fno-reg-share", "Under -O, give each promoted local a register of its own instead of sharing one between locals whose lives never overlap. A debugging escape hatch", &cliParseNop},
     {str_lit("-fno-inline"), 0, CLI_NO_INLINE, "-fno-inline", "Leave every call a call instead of splicing small accessors (`Len`, `At`, `UnWrap`) into their callers. A debugging escape hatch: if a program misbehaves, this says whether inlining is implicated.", &cliParseNop},
 
 };
@@ -561,6 +562,7 @@ int cliParseArgs(CliArgs *args, int argc, char **argv) {
             case CLI_TERRY:   cliTerryInfo(); break;
             case CLI_NO_INLINE: args->no_inline = 1; break;
             case CLI_NO_REG_PROMOTE: args->no_reg_promote = 1; break;
+            case CLI_NO_REG_SHARE: args->no_reg_share = 1; break;
             case CLI_OPTIMISE: args->optimise = 1; break;
         }
     }
