@@ -35,8 +35,10 @@ typedef struct Bap {
     AoStr *fwd;      /* class X; forward declarations */
     AoStr *defs;     /* class and union definitions, dependency order */
     Map *type_names; /* AstType * -> AoStr * name */
+    Map *type_home;  /* bapKey -> 1 + the file id of its definition */
     Set *defined;    /* AstType * whose definition is in `defs` */
     Set *declared;   /* AstType * with a forward declaration */
+    Set *emitted;    /* bapKey whose definition is written out in `defs` */
     Set *names_used; /* every name given to a type */
     int anon;
     int lvl;         /* how tightly the last expression printed binds */
@@ -120,6 +122,10 @@ static int bapIsReserved(const char *name) {
 /* A C name as HolyC can write it: a reserved word gets a trailing `_` */
 static Set *bap_header_names;
 static u32 bap_main_id;
+/* The names of every class, union and typedef: C keeps a tag apart
+ * from a variable, HolyC does not, so lua's local `tm` beside time.h's
+ * `struct tm` reads as a type. A variable of such a name gets a `_` */
+static Set *bap_type_words;
 /* Headers converted as though written in the C file, see bapAbsorb */
 static Set *bap_absorbed;
 
@@ -150,7 +156,7 @@ static void bapHeaderNames(Cctrl *cc, u32 main_id) {
     }
 }
 
-static const char *bapId(const char *name) {
+static const char *bapIdEx(const char *name, int types_too) {
     if (!name) return name;
     size_t len = strlen(name);
     while (len && name[len - 1] == '_') len--;
@@ -158,7 +164,9 @@ static const char *bapId(const char *name) {
     char base[17];
     memcpy(base, name, len);
     base[len] = '\0';
-    if (!bapIsReserved(base)) return name;
+    if (!bapIsReserved(base) &&
+        !(types_too && bap_type_words && setHas(bap_type_words, base)))
+        return name;
     /* Shift past the header's own names of the family too: a header
      * global `class_` keeps its name, the C file's `class` is `class__` */
     int shift = 1;
@@ -171,14 +179,26 @@ static const char *bapId(const char *name) {
     return mprintf("%s%.*s", name, shift, "________________");
 }
 
+static const char *bapId(const char *name) {
+    return bapIdEx(name, 1);
+}
+
+/* A global keeps a type's name: it is its link name, which other units
+ * (parson's tests.c calls json_string(), beside struct json_string)
+ * know it by */
 static const char *bapIdGlobal(const char *name) {
     if (name && bap_header_names && setHas(bap_header_names, (void *)name)) {
         return name;
     }
-    return bapId(name);
+    return bapIdEx(name, 0);
 }
 
-static const char *bapIdField(AstType *cls, const char *name) {
+static int bapOwnType(Bap *b, AstType *t);
+/* A header's class keeps its fields' names. Asked of the definition: a
+ * copy of the class carries the file it was copied in */
+static const char *bapIdField(Bap *b, AstType *cls, const char *name) {
+    if (cls && (cls->kind == AST_TYPE_CLASS || cls->kind == AST_TYPE_UNION) &&
+        !bapOwnType(b, cls)) return name;
     if (cls && cls->file_id && !bapOwnId(cls->file_id)) return name;
     return bapId(name);
 }
@@ -214,7 +234,10 @@ static AoStr *bapTypedefName(Bap *b, AstType *t) {
     MapIter it;
     mapIterInit(b->cc->typedefs, &it);
     while (mapIterNext(&it)) {
-        if (it.node->value == t) {
+        AstType *d = it.node->value;
+        /* a copy of the type is the type: they share the field map */
+        if (d == t || (d && t->fields && d->kind == t->kind &&
+                       d->fields == t->fields)) {
             return aoStrPrintf("%.*s", (int)it.node->key_len,
                                (char *)it.node->key);
         }
@@ -236,6 +259,37 @@ static void *bapKey(Bap *b, AstType *t) {
     return t->fields ? (void *)t->fields : (void *)t;
 }
 
+/* Is a class or union this file's own, to be defined in its HolyC? A
+ * copy of the type - a member of it held by value is one - carries the
+ * file it was copied in, so ask the definition: the tag's, else the
+ * typedef's. A header's type is the header's, whoever holds it */
+static int bapOwnType(Bap *b, AstType *t) {
+    if (!bapIsAggregate(t)) return bapOwnId(t->file_id);
+    void *key = bapKey(b, t);
+    u64 home = (u64)mapGet(b->type_home, key);
+    if (!home) {
+        u32 id = t->file_id;
+        int found = 0;
+        Map *maps[3] = {b->cc->clsdefs, b->cc->uniondefs, b->cc->typedefs};
+        for (int m = 0; m < 3 && !found; ++m) {
+            if (!maps[m]) continue;
+            MapIter it;
+            mapIterInit(maps[m], &it);
+            while (mapIterNext(&it)) {
+                AstType *d = it.node->value;
+                if (!d || !bapIsAggregate(d) || bapKey(b, d) != key) continue;
+                if (!d->file_id) continue;
+                id = d->file_id;
+                found = 1;
+                break;
+            }
+        }
+        home = (u64)id + 1;
+        mapAdd(b->type_home, key, (void *)home);
+    }
+    return bapOwnId((u32)(home - 1));
+}
+
 static int bapNameTaken(Bap *b, const char *name) {
     Cctrl *cc = b->cc;
     if (setHas(b->names_used, (void *)name)) return 1;
@@ -251,10 +305,26 @@ static AoStr *bapTypeStr(Bap *b, AstType *t);
 static void bapDefine(Bap *b, AstType *t) {
     while (t && (t->kind == AST_TYPE_ARRAY)) t = t->ptr;
     if (!bapIsAggregate(t) || !t->fields) return;
-    if (!bapOwnId(t->file_id)) return; /* from a header */
+    if (!bapOwnType(b, t)) return; /* from a header */
     if (setHas(b->defined, bapKey(b, t))) return;
     setAdd(b->defined, bapKey(b, t));
     AoStr *name = bapTypeName(b, t);
+
+    /* `__attribute__((packed))`: HolyC has no way to say it, and the
+     * class it would print is laid out with padding the C has not */
+    if (t->alignment == 1) {
+        MapIter pi;
+        mapIterInit(t->fields, &pi);
+        while (mapIterNext(&pi)) {
+            AstType *f = pi.node->value;
+            if (f && f->bit_width <= 0 && astTypeAlign(f) > 1) {
+                bapFail(b, t->line, "cannot convert the packed %s `%s`: "
+                        "HolyC has no packed layout",
+                        t->kind == AST_TYPE_UNION ? "union" : "struct",
+                        name->data);
+            }
+        }
+    }
 
     /* Members held by value must be complete first */
     MapIter it;
@@ -271,6 +341,7 @@ static void bapDefine(Bap *b, AstType *t) {
     bapFields(b, def, t, seen, 2);
     aoStrCatPrintf(def, "};\n\n");
     aoStrCatAoStr(b->defs, def);
+    setAdd(b->emitted, bapKey(b, t));
 }
 
 /* The unnamed bitfields declared just before `name` (NULL: at the end) */
@@ -342,7 +413,7 @@ static AoStr *bapTypeName(Bap *b, AstType *t) {
         name = aoStrPrintf("Anon%d", ++b->anon);
     }
     /* C keeps tags apart from ordinary names; HolyC does not */
-    while (bapOwnId(t->file_id) &&
+    while (bapOwnType(b, t) &&
            (bapNameTaken(b, name->data) || bapIsReserved(name->data))) {
         name = aoStrPrintf("%s_t", name->data);
     }
@@ -405,8 +476,10 @@ static AoStr *bapDecl(Bap *b, AstType *t, const char *inner) {
         case AST_TYPE_CLASS:
         case AST_TYPE_UNION: {
             AoStr *name = bapTypeName(b, t);
-            if (bapOwnId(t->file_id) &&
-                !setHas(b->defined, bapKey(b, t)) &&
+            /* not yet written out: a member of a class being defined
+             * may point back to it (`union V { O *o; }` in `class O`) */
+            if (bapOwnType(b, t) &&
+                !setHas(b->emitted, bapKey(b, t)) &&
                 !setHas(b->declared, bapKey(b, t))) {
                 setAdd(b->declared, bapKey(b, t));
                 aoStrCatPrintf(b->fwd, "%s %s;\n",
@@ -1174,7 +1247,7 @@ static AoStr *bapInit(Bap *b, Ast *init, AstType *t) {
                 if (v && !(v->flags & AST_FLAG_INIT_GAP)) {
                     AoStr *val = et ? bapInit(b, v, et) : bapExpr(b, v);
                     val = bapAt(val, b->lvl, LV_BINARY);
-                    s = aoStrPrintf(".%s = %s", bapIdField(it_t, bapFieldNameAt(it_t, k)), val->data);
+                    s = aoStrPrintf(".%s = %s", bapIdField(b, it_t, bapFieldNameAt(it_t, k)), val->data);
                 }
             } else {
                 s = et ? bapInit(b, e, et) : bapExpr(b, e);
@@ -1266,10 +1339,10 @@ static AoStr *bapExpr(Bap *b, Ast *ast) {
             if (cls->kind == AST_UNOP && cls->unop == AST_UN_OP_DEREF &&
                 cls->deref_symbol == TK_ARROW) {
                 AoStr *p = bapOperand(b, cls->operand, LV_POSTFIX);
-                s = aoStrPrintf("%s->%s", p->data, bapIdField(cls->type, ast->field));
+                s = aoStrPrintf("%s->%s", p->data, bapIdField(b, cls->type, ast->field));
             } else {
                 AoStr *o = bapOperand(b, cls, LV_POSTFIX);
-                s = aoStrPrintf("%s.%s", o->data, bapIdField(cls->type, ast->field));
+                s = aoStrPrintf("%s.%s", o->data, bapIdField(b, cls->type, ast->field));
             }
             b->lvl = LV_POSTFIX;
             return s;
@@ -1898,13 +1971,28 @@ AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
     b.infile = infile;
     b.file_id = bapFileId(cc, infile);
     bap_main_id = b.file_id;
+    bap_type_words = setNew(64, &set_cstring_type);
+    {
+        Map *maps[3] = {cc->clsdefs, cc->uniondefs, cc->typedefs};
+        for (int m = 0; m < 3; ++m) {
+            if (!maps[m]) continue;
+            MapIter it;
+            mapIterInit(maps[m], &it);
+            while (mapIterNext(&it)) {
+                setAdd(bap_type_words, strndup((char *)it.node->key,
+                                               it.node->key_len));
+            }
+        }
+    }
     bapAbsorb(cc, b.file_id);
     bapHeaderNames(cc, b.file_id);
     b.fwd = aoStrNew();
     b.defs = aoStrNew();
     b.type_names = mapNew(32, &map_uint_to_uint_type);
+    b.type_home = mapNew(32, &map_uint_to_uint_type);
     b.defined = setNew(32, &set_uint_type);
     b.declared = setNew(32, &set_uint_type);
+    b.emitted = setNew(32, &set_uint_type);
     b.names_used = setNew(32, &set_cstring_type);
 
     AoStr *protos = aoStrNew();
@@ -1972,15 +2060,16 @@ AoStr *baptize(Cctrl *cc, const char *infile, const char *outfile) {
     }
 
     /* Every class and union the file defines, used or not, and those
-     * met only through a pointer (`s->f2` needs `S2` whole) */
-    Map *tag_maps[2] = {cc->clsdefs, cc->uniondefs};
-    for (int m = 0; m < 2; ++m) {
+     * met only through a pointer (`s->f2` needs `S2` whole). An
+     * unnamed one is in the typedefs alone: lua's `RanState` */
+    Map *tag_maps[3] = {cc->clsdefs, cc->uniondefs, cc->typedefs};
+    for (int m = 0; m < 3; ++m) {
         if (!tag_maps[m]) continue;
         MapIter mi;
         mapIterInit(tag_maps[m], &mi);
         while (mapIterNext(&mi)) {
             AstType *t = mi.node->value;
-            if (t && bapOwnId(t->file_id)) bapDefine(&b, t);
+            if (t && bapOwnType(&b, t)) bapDefine(&b, t);
         }
     }
 

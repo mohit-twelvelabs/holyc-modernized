@@ -4,3 +4,14 @@
 # 00209: calls through `int (*fp)()` with arguments. Before C23 an empty
 # parameter list meant "unspecified"; HolyC, like C23, reads it as none.
 00209
+#
+# btree: includes <stdatomic.h>; hcc has no C11 atomics.
+btree
+# http-parser: test.c declares a variable-length array, which hcc lacks.
+http-parser
+# 29_layout_line_include: packed structs; HolyC has no packed layout, so
+# Baptize refuses them by name instead of printing a padded class.
+29_layout_line_include
+# 00210: packed unions; alike in size, but aligned to 1 where HolyC would
+# align them to 2, so Baptize refuses them.
+00210

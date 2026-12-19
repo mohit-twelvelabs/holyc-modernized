@@ -38,6 +38,8 @@ srcs=()
 for a in "$@"; do srcs+=("$(cd "$(dirname "$a")" && pwd)/$(basename "$a")"); done
 if [ ${#srcs[@]} -eq 0 ]; then
     for f in "$ROOT"/src/tests/cdiff/*.c "$HERE"/cases/*.c; do
+        # a two-unit cdiff test: its main alone is not a program
+        [ -f "$ROOT/src/tests/cdiff/parts/$(basename "$f")" ] && continue
         srcs+=("$f")
     done
     if [ -d "$CORPUS" ]; then
