@@ -1633,7 +1633,7 @@ static void a64ScalarToStack(A64Ctx *ctx, IrValue *a, int is_fp, int nsaa) {
          * register arguments - two `CGRect`s fill all eight - and
          * bouncing the overflow through d0 replaced the first of them.
          * v19 is nobody's: not an argument register, not callee-saved,
-         * and not in the allocator's pool (d8-d18). */
+         * and not in the allocator's pool (d8-d18, d22-d31). */
         a64LoadToFpr(ctx, a, (int)19 /*v19*/);
         E2(ctx, A64MN_STR, a64MirFpSized((int)irValueByteSize(a), 19), mir_mem(mir_sp(), nsaa));
     } else {
@@ -3665,7 +3665,11 @@ void aarch64InitRegPool(void) {
      *            irCollectCallArgValues. Listed last, high to low, so
      *            the hazard-free registers are preferred and the
      *            least-often-occupied argument slots go first.
-     *   d16-d18  caller-saved FP temporaries; same bargain for floats
+     *   d16-d18, d22-d31  caller-saved FP temporaries (all of them
+     *            but the emitter's d20/d21 scratch and d19, which stages
+     *            a stack-passed float argument); same bargain for
+     *            floats. Three were too few: a float expression of any
+     *            size spilled every temporary to the stack.
      *
      * x11/x12/x17 and d20/d21 are the emitter's scratch (A64_S0-S2, A64_F0-F1;
      * x11 also builds the va_list in the prologue), x8 sret, x9/x10
@@ -3674,7 +3678,9 @@ void aarch64InitRegPool(void) {
     static const char *kLeafFree[] = { "x13","x14","x15",
                                        "x7","x6","x5","x4","x3",
                                        "x2","x1","x0",
-                                       "d16","d17","d18" };
+                                       "d16","d17","d18",
+                                       "d22","d23","d24","d25","d26",
+                                       "d27","d28","d29","d30","d31" };
     pool.leaf_free_regs = aarch64MakeAoStrVec(kLeafFree,
             (int)(sizeof(kLeafFree) / sizeof(kLeafFree[0])));
     pool.callee_saved_regs = aarch64MakeAoStrVec(kCalleeSaved,
