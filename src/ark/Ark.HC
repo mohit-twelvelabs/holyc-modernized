@@ -78,6 +78,7 @@ class ArkCovenant
   U8 *units;     /* HolyC files compiled one by one, like C files */
   U8 *expect;    /* the output the test must print, instead of cc's */
   I64 expect_rc; /* and its exit status */
+  U8 *run_in;    /* where judged programs run, under the source root */
   I64 timeout;
   U8 *root;      /* where the sources are: the clone, or dir */
   U8 *defines;   /* -D names, for hcc and cc */
@@ -255,6 +256,7 @@ U0 ArkCovenantSet(ArkCovenant *cov, U8 *key, U8 *val)
   else if (!StrCmp(key, "test"))    slot = &cov->test;
   else if (!StrCmp(key, "mask"))    slot = &cov->mask;
   else if (!StrCmp(key, "expect"))  slot = &cov->expect;
+  else if (!StrCmp(key, "run_in"))  slot = &cov->run_in;
   else if (!StrCmp(key, "expect_rc")) {
     cov->expect_rc = Atoi(val);
     return;
@@ -743,6 +745,8 @@ I64 ArkObserve(ArkCovenant *cov, U8 *dir, U8 *cmd, U8 *out, U8 *err)
 {
   U8 *rc_file = StrPrint(NULL, "%s.rc", out);
   U8 *raw = StrPrint(NULL, "%s.raw", out);
+  /* a test that reads its data files runs where they are */
+  if (cov->run_in) dir = StrPrint(NULL, "%s/%s", cov->root, cov->run_in);
   U8 *sh = StrPrint(NULL,
     "cd %s && { perl -e 'alarm shift; exec @ARGV' %d %s >%s 2>%s; } 2>/dev/null; "
     "echo $? >%s",
@@ -810,7 +814,7 @@ I64 ArkReference(ArkCovenant *cov, U8 *work, U8 *want, U8 *extra)
     ArkSys(StrPrint(NULL, "head -3 %s", ArkQ(err)));
     return -1;
   }
-  return ArkObserve(cov, work, "./ref", want, StrPrint(NULL, "%s/ref.run.err", work));
+  return ArkObserve(cov, work, ArkQ(ref), want, StrPrint(NULL, "%s/ref.run.err", work));
 }
 
 /* Build `plan` with hcc and run it three ways; each must match want and
@@ -844,7 +848,7 @@ Bool ArkAgree(ArkCovenant *cov, U8 *work, ArkPlan *plan, U8 *want, I64 wrc, U8 *
       continue;
     }
     if (lib) rc = ArkObserve(cov, work, ArkJitCmd(cov, plan, lib), got, err);
-    else rc = ArkObserve(cov, work, "./bin", got, StrPrint(NULL, "%s/run.err", work));
+    else rc = ArkObserve(cov, work, ArkQ(bin), got, StrPrint(NULL, "%s/run.err", work));
     if (rc != wrc || !ArkSameFile(want, got)) {
       "FAIL %s%s [%s] exit %d, want %d\n", cov->name, what, mode, rc, wrc;
       ArkShowErrors(err);
@@ -1026,8 +1030,11 @@ Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
   }
   U8 *test = StrPrint(NULL, "src/%s", ArkBasename(plan->main));
 
-  /* the headers the C includes (cc -MM says which), as they lie under
-   * the source root */
+  /* the files the C includes (cc -MM says which), as they lie under
+   * the source root: headers, and any other file a source #includes,
+   * like utf8proc's tables in utf8proc_data.c - a compiled source too:
+   * lz4hc.c includes lz4.c for its definitions. A rule's own source
+   * (`x.c` of `x.o:`) is not: that C is what the package replaces */
   U8 *deps = StrPrint(NULL, "%s/deps", into);
   for (I64 i = 0; i < csrcs->size; i++) {
     if (ArkSys(StrPrint(NULL, "%s -MM %s%s %s >>%s 2>/dev/null", ark_cc,
@@ -1038,11 +1045,18 @@ Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
   PtrVec *words = ArkWords(ArkReadAll(deps));
   ArkSys(StrPrint(NULL, "rm -f %s", ArkQ(deps)));
   U8 *hdrs = ArkDup("");
+  U8 *own_src = NULL;
   for (I64 i = 0; i < words->size; i++) {
     U8 *w = words->entries[i];
-    if (!ArkEndsWith(w, ".h")) continue;
+    if (ArkEndsWith(w, ".o:")) {
+      own_src = StrPrint(NULL, "%sc", ArkDupN(w, StrLen(w) - 2));
+      continue;
+    }
+    if (!StrCmp(w, "\\")) continue;
+    if (own_src && !StrCmp(ArkBasename(w), own_src)) { own_src = NULL; continue; }
     U8 *abs = realpath(w, NULL);
-    U8 *rel = abs ? ArkUnder(abs, cov->root) : NULL;
+    if (!abs) continue;
+    U8 *rel = ArkUnder(abs, cov->root);
     if (rel && !strstr(StrPrint(NULL, " %s ", hdrs), StrPrint(NULL, " %s ", ArkQ(rel))))
       hdrs = StrPrint(NULL, "%s %s", hdrs, ArkQ(rel));
   }
@@ -1072,6 +1086,8 @@ Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
       ArkMkDirP(StrPrint(NULL, "%s/%s", into, inc));
       ArkSys(StrPrint(NULL, "cp %s/*.h %s/%s 2>/dev/null", ArkQ(d), ArkQ(into), inc));
     }
+    /* made even with no header in it: `#include "../x.h"` goes through it */
+    ArkMkDirP(StrPrint(NULL, "%s/%s", into, inc));
     if (!strstr(StrPrint(NULL, " %s ", incs), StrPrint(NULL, " %s ", inc)))
       incs = StrPrint(NULL, "%s%s%s", incs, incs[0] ? " " : "", inc);
   }
@@ -1081,6 +1097,17 @@ Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
     "cd %s && for f in LICENSE* LICENCE* COPYING* UNLICENSE*; do "
     "[ -f \"$f\" ] && cp \"$f\" %s/; done; true", ArkQ(cov->root), ArkQ(into)));
   ArkCopy(want, StrPrint(NULL, "%s/expect.txt", into));
+  if (cov->run_in) {
+    /* the data the test reads, where it reads it: not the C, which the
+     * package has replaced, nor the repository's history */
+    U8 *to = StrPrint(NULL, "%s/%s", into, cov->run_in);
+    ArkMkDirP(to);
+    if (ArkSys(StrPrint(NULL, "cd %s && tar -cf - --exclude='*.c' "
+                        "--exclude=.git --exclude=.github . | "
+                        "(cd %s && tar -xf -)", ArkQ(StrPrint(NULL, "%s/%s",
+                        cov->root, cov->run_in)), ArkQ(to))))
+      ArkDie("%s: cannot copy %s", cov->name, cov->run_in);
+  }
 
   U8 *text = StrPrint(NULL,
     "// %s in HolyC: its C baptized by `ark baptize --into`, and judged\n"
@@ -1100,6 +1127,7 @@ Bool ArkBaptizeInto(ArkCovenant *cov, PtrVec *csrcs, ArkPlan *plan, U8 *want,
   if (cov->defines) text = StrPrint(NULL, "%sDefines(%s);\n", text, ArkHStr(cov->defines));
   if (cov->clibs) text = StrPrint(NULL, "%sCLibs(%s);\n", text, ArkHStr(cov->clibs));
   if (cov->mask) text = StrPrint(NULL, "%sMask(%s);\n", text, ArkHStr(cov->mask));
+  if (cov->run_in) text = StrPrint(NULL, "%sRunIn(%s);\n", text, ArkHStr(cov->run_in));
   if (cov->timeout != 20) text = StrPrint(NULL, "%sTimeout(%d);\n", text, cov->timeout);
   text = StrPrint(NULL, "%sExpect(\"expect.txt\", %d);\n", text, wrc);
   ArkWriteAll(StrPrint(NULL, "%s/Covenant.HC", into), text);
@@ -1143,6 +1171,7 @@ U0 ArkInfoPkg(ArkCovenant *cov)
   if (cov->uses)    "uses     %s\n", cov->uses;
   if (cov->defines) "defines  %s\n", cov->defines;
   if (cov->expect)  "expect   %s (exit %d)\n", cov->expect, cov->expect_rc;
+  if (cov->run_in)  "run in   %s\n", cov->run_in;
   "build    %s\n", cov->build;
 }
 

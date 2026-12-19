@@ -64,6 +64,8 @@ U0 Expect(U8 *file, I64 exit_status=0)
   CovenantSay("expect", file);
   CovenantSay("expect_rc", StrPrint(NULL, "%d", exit_status));
 }
+/* Where the test runs, under the source root, when it reads data files */
+U0 RunIn(U8 *dir)       { CovenantSay("run_in", dir); }
 U0 Timeout(I64 seconds) { CovenantSay("timeout", StrPrint(NULL, "%d", seconds)); }
 
 /* A file beside the Covenant, rather than in the fetched sources */

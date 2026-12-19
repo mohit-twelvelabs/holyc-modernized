@@ -1,0 +1,7 @@
+# Registry Covenants whose test hcc does not yet build or run as cc does.
+# One name per line; a line starting with # is a note.
+#
+# btree: includes <stdatomic.h>; hcc has no C11 atomics.
+btree
+# http-parser: test.c declares a variable-length array, which hcc lacks.
+http-parser

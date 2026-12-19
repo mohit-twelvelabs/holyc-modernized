@@ -302,10 +302,13 @@ When the C file `#define`s something before an `#include`, such as
 `#define X_IMPLEMENTATION`, those lines go verbatim into a C header beside
 the output, `file.baptize.h`, which the HolyC includes. A construct it cannot
 express yet is an error naming the line. `src/tests/baptize/run.sh` checks
-the output against the C compiler's on 240+ programs, and `ark baptize
---judge` does the same for cJSON, jsmn, tinyexpr and zlib, a HolyC file
+the output against the C compiler's on 280+ programs, and `ark baptize
+--judge` does the same for every package in `covenants/`, a HolyC file
 per C file. A header the C file `#include`s after its own code has begun
-(zlib's `crc32.h` tables) is converted with that code. Outside those,
+(zlib's `crc32.h` tables) is converted with that code. It refuses, by
+name, a packed `struct` or `union` (HolyC has no packed layout). C code
+between two `#include`s lands after both, since the `#include`s stay at
+the top; and a `.c` file another file `#include`s stays C. Outside those,
 compare a converted program's output with the original's before relying
 on it.
 
@@ -331,8 +334,11 @@ source root), `Defines` `-D` names, `CLibs` linker arguments, and `Uses`
 the packages it builds on: registry names or paths relative to the
 Covenant. Lists add up over several calls. A `Source` needs a pin (a
 commit), so every build is the same. `Mask` is a `sed -E` pattern
-blanked in judged output (timings), `Timeout` is in seconds, and
-`Mine("f")` is a file beside the Covenant. Being HolyC, a Covenant can
+blanked in judged output (timings), `Timeout` is in seconds,
+`RunIn("dir")` runs the test from a directory under the source root
+(for a test that opens data files beside it), and `Mine("f")` is a file
+beside the Covenant: a test of our own, for a library whose tests need
+more than a C compiler. Being HolyC, a Covenant can
 decide things: `if (...) Defines("X");`. A misspelt call is an hcc
 error at its line in `Covenant.HC`.
 
@@ -360,8 +366,12 @@ written to `$ARK_HOME/holy/<name>` (or `--into=dir`) as `<name>.holy`:
 the HolyC as `Units`, the headers the C includes, the upstream licence,
 and `expect.txt`, what cc's build printed. The package is then judged
 alone against `expect.txt`, with no C file present, and a HolyC program
-uses it with `Uses("cjson.holy");`. cJSON, jsmn, tinyexpr and zlib
-convert this way. Two limits: the public headers stay C headers (hcc
+uses it with `Uses("cjson.holy");`. 21 of the 23 packages in
+`covenants/` convert this way: cJSON, crypto-algorithms, fe, inih, jsmn,
+Lua 5.4 (25,000 lines of HolyC), lz4, map, md4c, Monocypher, parson,
+picohttpparser, sds, stb_ds, tiny-AES, tinyexpr, utf8proc, uthash, vec,
+xxHash and zlib. btree needs C11 atomics and http-parser's test a
+variable-length array, neither of which hcc has. Two limits: the public headers stay C headers (hcc
 reads them in C mode), so a header-only library such as jsmn keeps its
 code in C; and a package that `Uses` another is not converted yet.
 
