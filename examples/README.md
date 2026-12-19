@@ -8,4 +8,6 @@
 | [baptize/collatz.c](baptize/collatz.c) | C to convert | `hcc -baptize baptize/collatz.c -o collatz.HC && hcc -jit collatz.HC` |
 | [baptize/collatz.HC](baptize/collatz.HC) | what Baptize writes for it | `hcc -jit baptize/collatz.HC` |
 
-For packages, start with `ark new <name>`. See [../docs/ark.md](../docs/ark.md).
+| [psalm/](psalm/) | an Ark package: HolyC using the cJSON C library | `cd psalm && ark run .` |
+
+For a package of your own, start with `ark new <name>`. See [../docs/ark.md](../docs/ark.md).

@@ -94,8 +94,25 @@ hcc -baptize examples/baptize/collatz.c -o collatz.HC
 hcc -jit collatz.HC                 # prints exactly what the C prints
 
 ark new psalm                       # psalm/Covenant.HC + psalm/Main.HC
-cd psalm && ark add cjson           # depend on a C library
-ark run psalm                       # fetched, built and run under the JIT
+cd psalm
+ark add cjson                       # depend on a C library
+```
+
+Now `Main.HC` can use cJSON as if it were HolyC:
+
+```hc
+#include "cJSON.h"
+
+cJSON *psalm = cJSON_Parse("{\"psalm\": 23, \"verse\": \"The Lord is my shepherd\"}");
+"Psalm %d: %s\n", cJSON_GetObjectItem(psalm, "psalm")->valueint,
+                  cJSON_GetObjectItem(psalm, "verse")->valuestring;
+cJSON_Delete(psalm);
+```
+
+```sh
+ark run .                           # fetches cJSON, builds it with hcc, runs under the JIT
+# Psalm 23: The Lord is my shepherd
+ark install .                       # a native, optimised binary in ~/.ark/bin
 ```
 
 All of these are in [`examples/`](examples/).
@@ -283,10 +300,11 @@ flowchart LR
 ```sh
 ark list                     # every package: name, version, about
 ark search json              # find one
-ark new psalm                # a new package of your own
-ark add cjson                # depend on one (run inside psalm/)
-ark run psalm -- a b         # run under hcc -jit
-ark install psalm            # build -O into $ARK_HOME/bin
+ark new psalm && cd psalm    # a new package of your own
+ark add cjson                # depend on one
+ark run . -- a b             # run under hcc -jit, with arguments
+ark build . -O               # a native binary in ./build
+ark install .                # build -O into $ARK_HOME/bin (~/.ark/bin)
 ark judge zlib               # cc and hcc must agree, byte for byte
 ```
 
