@@ -144,6 +144,7 @@ typedef enum AstKind {
     AST_TERNARY       = 300,  /* cond ? then : els */
     AST_COMPOUND_LIT  = 301,  /* (T){ ... }: declvar initialised by declinit */
     AST_SEQ           = 302,  /* evaluate `stms` in order; the last is the value */
+    AST_LOCK          = 303,  /* TempleOS lock { ... }: try_body under the lock */
 } AstKind;
 
 /* @Cleanup
@@ -601,6 +602,7 @@ Ast *astFunction(AstType *rettype, char *fname, int len, Vec *params,
                  Ast *body, List *locals, int has_var_args);
 Ast *astReturn(Ast *retval, AstType *rettype);
 Ast *astTry(Ast *try_body, Ast *catch_body);
+Ast *astLock(Ast *body);
 Ast *astThrow(Ast *value);
 Ast *astFunctionPtr(AstType *type,
                     char *fname,

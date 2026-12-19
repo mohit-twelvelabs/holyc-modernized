@@ -2577,6 +2577,10 @@ static_named:;
             }
 
             case KW_GOTO: {
+                if (cc->lock_depth) {
+                    cctrlRaiseException(cc, "`goto` inside `lock { }` is "
+                            "not allowed: the lock would not be given back");
+                }
                 tok = cctrlTokenGet(cc);
                 if (tok == NULL) {
                     cctrlRaiseException(cc,
@@ -2608,6 +2612,18 @@ static_named:;
 
     /* Hacked in goto label ;) */
     peek = cctrlTokenPeek(cc);
+    if (tok->tk_type == TK_IDENT && tokenPunctIs(peek,'{') &&
+        tok->len == 4 && !memcmp(tok->start, "lock", 4) &&
+        !(cc->flags & CCTRL_C_SOURCE)) {
+        /* TempleOS `lock { ... }`: the block runs holding the one lock
+         * all lock blocks share. `goto` and labels are refused inside:
+         * a jump could leave without giving the lock back */
+        cctrlTokenGet(cc);
+        cc->lock_depth++;
+        Ast *body = parseCompoundStatement(cc);
+        cc->lock_depth--;
+        return astLock(body);
+    }
     if (tok->tk_type == TK_IDENT && tokenPunctIs(peek,':') &&
         cc->tmp_case_list && !(cc->flags & CCTRL_C_SOURCE) &&
         ((tok->len == 5 && !memcmp(tok->start, "start", 5)) ||
@@ -2615,6 +2631,10 @@ static_named:;
         return parseSubSwitch(cc, tok->len == 5);
     }
     if (tok->tk_type == TK_IDENT && tokenPunctIs(peek,':')) {
+        if (cc->lock_depth) {
+            cctrlRaiseException(cc, "A label inside `lock { }` is not "
+                                    "allowed");
+        }
         label = createFunctionLevelGotoLabel(cc,tok);
         ret = astLabel(label);
         /* consume ':' */
@@ -4000,6 +4020,16 @@ extern_data: ;
             /* top level function call. In C, a type's name before `(`
              * starts a declarator instead: `size_t (*len)(const char *);` */
             peek = cctrlTokenPeek(cc);
+            /* Top-level `lock { ... }`, same as inside a function */
+            if (tokenPunctIs(peek,'{') && tok->len == 4 &&
+                !memcmp(tok->start, "lock", 4) &&
+                !(cc->flags & CCTRL_C_SOURCE) &&
+                !cctrlGetTypeOfToken(cc,tok)) {
+                cc->tmp_locals = astListNew();
+                *is_global = 1;
+                cctrlTokenRewind(cc);
+                return parseStatement(cc);
+            }
             /* So does a class's name before `(*` in HolyC: no type can
              * be called, `T (*Pick(I64 w))(I64 x)` returns a pointer */
             if (tokenPunctIs(peek,'(') &&

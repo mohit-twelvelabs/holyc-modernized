@@ -360,3 +360,40 @@ U0 ThreadPoolRelease(ThreadPool *pool)
     Free(pool);
   }
 }
+
+/* TempleOS `lock { ... }`: one lock every lock block in the program
+ * shares, taken on entry and given back however the block is left
+ * (falling off the end, `return`, `break`, `continue`). A thread may
+ * enter lock blocks inside its own. The mutex starts out initialised,
+ * in the program's data, so no two threads can race to set it up. */
+#ifdef IS_MACOS
+pthread_mutex_t hcc_lock_mutex = {0x32AAABA7}; /* PTHREAD_MUTEX_INITIALIZER */
+#else
+pthread_mutex_t hcc_lock_mutex;                /* all zero on glibc */
+#endif
+extern "c" U64 pthread_self();
+static U64 hcc_lock_owner = 0;
+static I64 hcc_lock_depth = 0;
+
+public U0 HCC_LockEnter(I64 unused)
+{
+  U64 me = pthread_self();
+  /* only this thread ever stores its own id here */
+  if (hcc_lock_owner == me) {
+    hcc_lock_depth++;
+    return;
+  }
+  if (pthread_mutex_lock(&hcc_lock_mutex) != 0) {
+    "lock {}: the lock could not be taken\n";
+    Exit(1);
+  }
+  hcc_lock_owner = me;
+  hcc_lock_depth = 1;
+}
+
+public U0 HCC_LockLeave(I64 unused)
+{
+  if (--hcc_lock_depth > 0) return;
+  hcc_lock_owner = 0;
+  pthread_mutex_unlock(&hcc_lock_mutex);
+}

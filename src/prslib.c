@@ -3010,6 +3010,7 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                 case AST_LABEL: case AST_BREAK: case AST_CONTINUE:
                 case AST_CASE: case AST_DEFAULT: case AST_ASM_STMT:
                 case AST_TRY: case AST_THROW: case AST_COMMENT:
+                case AST_LOCK:
                     break;
                 default:
                     type = last->type;

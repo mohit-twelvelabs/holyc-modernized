@@ -255,6 +255,43 @@ with a raw string. See `./src/repl.c` for some built in functions.
   own `va_list` (Apple AArch64's stack slots, the AAPCS64 record on Linux
   AArch64, the System V record on x86_64).
 
+### TempleOS features, and how they behave here
+
+These work as in TempleOS, with the differences noted:
+
+- `#exe { ... }` runs at compile time, and whatever it `StreamPrint()`s is
+  compiled in its place. hcc runs the block as a separate program under
+  the JIT. That program sees the standard library, but not what the file
+  defined before the block. Its other output goes to stderr. A block in a
+  branch `#if` leaves out is never run, and the LSP never runs blocks.
+  Compiling a file that has `#exe` runs its code, so treat such files
+  like build scripts.
+- Sub-switches: `start:` code runs before each case up to `end:`, and
+  `break` in those cases runs the `end:` code. `default:` cannot go
+  between `start:` and `end:`, and sub-switches cannot nest.
+- `case 4...7:` ranges, written with or without spaces.
+- An integer's parts as members: `x.u8[1]`, `x.i16[0]`, `x.u32[1]`,
+  `x.u64`. A part as wide as the integer is a value; a narrower one is an
+  array. They need a variable, not a computed value.
+- `lastclass` as a default argument: the previous argument's type name,
+  without pointers. `ClassRep(&p)` passes `"CPoint"`.
+- `` a ` b `` is a power, binding tighter than `*`. On two integers it gives
+  an `I64` (negative powers give 0, except for bases 1 and -1); with an
+  `F64` on either side it gives an `F64`.
+- `lock { ... }` runs its block holding one lock that every lock block
+  shares. TempleOS instead makes each memory update atomic. The lock is
+  released on every way out of the block (the end, `return`, `break`,
+  `continue`). `goto` and labels inside a lock are refused. A `throw` out
+  of a lock does not release it.
+- `I64 reg i` (the compiler picks a register) and `I64 reg R15 i` (that
+  register); `noreg` keeps a variable in memory.
+- Class member meta data, `I64 x format "%d";`, parses and is dropped:
+  there is no class reflection at run time.
+
+Not here: the TempleOS kernel and its graphics, DolDoc rendering, `Spawn`
+and the task structure `Fs` (threads use pthreads, see `threads.HC`).
+`%X` in `Print` formats 32 bits; use `%lX` for a full `I64`.
+
 ## Experimental Transpiler
 A transpiler can be invoked using `hcc -transpile <file>.HC`, it is best effort 
 however can handle most cases, including assembly. Comments are not preserved

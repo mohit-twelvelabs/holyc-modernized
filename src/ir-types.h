@@ -509,6 +509,7 @@ typedef struct IrLoopCtx {
 typedef enum IrCleanupKind {
     IR_CLEANUP_DEFER = 0,
     IR_CLEANUP_TRY_LEAVE,
+    IR_CLEANUP_LOCK_LEAVE, /* lock { }: give the lock back */
 } IrCleanupKind;
 
 typedef struct IrCleanup {

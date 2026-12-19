@@ -510,6 +510,8 @@ public extern "c" I32 setjmp(U0 *env);
 public extern "c" U0 longjmp(U0 *env, I32 val);
 public U0 HCC_PushFrame(CatchFrame *f);
 public U0 HCC_TryLeave(CatchFrame *f);
+public U0 HCC_LockEnter(I64 unused);
+public U0 HCC_LockLeave(I64 unused);
 public U0 HCC_Throw(U64 v);
 
 public extern "c" F64 acos(F64 f1);

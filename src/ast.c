@@ -766,6 +766,13 @@ Ast *astTry(Ast *try_body, Ast *catch_body) {
     return ast;
 }
 
+Ast *astLock(Ast *body) {
+    Ast *ast = astNew();
+    ast->kind = AST_LOCK;
+    ast->try_body = body;
+    return ast;
+}
+
 Ast *astThrow(Ast *value) {
     Ast *ast = astNew();
     ast->kind = AST_THROW;
@@ -2243,6 +2250,12 @@ void _astToString(AoStr *str, Ast *ast, int depth) {
             astStringEndStmt(str);
             break;
 
+        case AST_LOCK:
+            aoStrCatPrintf(str, "<lock>\n");
+            _astToString(str, ast->try_body, depth+1);
+            astStringEndStmt(str);
+            break;
+
         case AST_TRY:
             aoStrCatPrintf(str, "<try>\n");
             _astToString(str, ast->try_body, depth+1);
@@ -2519,6 +2532,7 @@ char *astKindToString(AstKind kind) {
         case AST_BINOP:         return "AST_BINOP";
         case AST_UNOP:          return "AST_UNOP";
         case AST_TRY:           return "AST_TRY";
+        case AST_LOCK:          return "AST_LOCK";
         case AST_THROW:         return "AST_THROW";
             break;
     }
@@ -2761,6 +2775,11 @@ static void _astLValueToString(AoStr *str, Ast *ast, u64 lexeme_flags) {
                     lexemePunctToStringWithFlags(';',lexeme_flags));
             break;
 
+        case AST_LOCK:
+            aoStrCatPrintf(str, "lock ");
+            _astLValueToString(str, ast->try_body, lexeme_flags);
+            break;
+
         case AST_TRY:
             aoStrCatPrintf(str, "try ");
             _astLValueToString(str, ast->try_body, lexeme_flags);
@@ -2950,6 +2969,7 @@ const char *astKindToHumanReadable(Ast *ast) {
         case AST_FOR: return "for loop";
         case AST_RETURN: return "return statement";
         case AST_TRY: return "try/catch statement";
+        case AST_LOCK: return "lock statement";
         case AST_THROW: return "throw statement";
         case AST_DO_WHILE: return "do-while loop";
         case AST_WHILE: return "while loop";

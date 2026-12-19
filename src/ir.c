@@ -78,6 +78,17 @@ static void irScopeAddTryLeave(IrCtx *ctx, IrValue *frame) {
     listAppend(sc->cleanups, c);
 }
 
+static void irScopeAddLockLeave(IrCtx *ctx) {
+    IrScopeCtx *sc = &ctx->scope_stack[ctx->scope_depth - 1];
+    if (!sc->cleanups) sc->cleanups = listNew();
+    IrCleanup *c = (IrCleanup *)malloc(sizeof(IrCleanup));
+    c->kind = IR_CLEANUP_LOCK_LEAVE;
+    c->stmt = NULL;
+    c->frame = NULL;
+    c->bit = -1;
+    listAppend(sc->cleanups, c);
+}
+
 static void irRunOneScopeCleanups(IrCtx *ctx, IrScopeCtx *sc) {
     if (!sc->cleanups) return;
     /* Reverse registration order: the list is circular and doubly
@@ -85,7 +96,12 @@ static void irRunOneScopeCleanups(IrCtx *ctx, IrScopeCtx *sc) {
     for (List *p = sc->cleanups->prev; p != sc->cleanups; p = p->prev) {
         if (ctx->cur_block->sealed) return;
         IrCleanup *c = (IrCleanup *)p->value;
-        irEmitRuntimeCall1(ctx, "HCC_TryLeave", IR_TYPE_VOID, 8, c->frame);
+        if (c->kind == IR_CLEANUP_LOCK_LEAVE) {
+            irEmitRuntimeCall1(ctx, "HCC_LockLeave", IR_TYPE_VOID, 8,
+                               irConstInt(IR_TYPE_I64, 0));
+        } else {
+            irEmitRuntimeCall1(ctx, "HCC_TryLeave", IR_TYPE_VOID, 8, c->frame);
+        }
     }
 }
 
@@ -3360,6 +3376,18 @@ void irLowerAst(IrCtx *ctx, Ast *ast) {
             break;
         }
 
+        case AST_LOCK: {
+            /* Taken here; the scope's cleanup gives it back on every way
+             * out of the block */
+            irEmitRuntimeCall1(ctx, "HCC_LockEnter", IR_TYPE_VOID, 8,
+                               irConstInt(IR_TYPE_I64, 0));
+            irPushScope(ctx);
+            irScopeAddLockLeave(ctx);
+            irLowerAst(ctx, ast->try_body);
+            irPopScope(ctx);
+            break;
+        }
+
         case AST_THROW: {
             irLowerThrow(ctx, ast);
             break;
@@ -3595,6 +3623,10 @@ static void irEscapeWalk(Ast *ast, Set *escape) {
             irEscapeWalk(ast->whilebody, escape);
             return;
         }
+
+        case AST_LOCK:
+            irEscapeWalk(ast->try_body, escape);
+            return;
 
         case AST_TRY: {
             irEscapeWalk(ast->try_body, escape);

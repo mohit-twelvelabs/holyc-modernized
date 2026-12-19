@@ -280,6 +280,8 @@ typedef struct Cctrl {
     /* Block-scoped struct/union tags: how deep in `{` blocks the parser
      * is, and the outer definitions an inner `struct T {...}` hid */
     int tag_depth;
+    /* Inside how many TempleOS `lock { }` blocks */
+    int lock_depth;
     /* Enumerators defined in a block, with what each name meant before
      * (ParseEnumShadow *), so the block's end can put that back */
     Vec *enum_shadow;
