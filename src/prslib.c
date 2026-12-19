@@ -303,9 +303,46 @@ AstType *parseCAdjustParamType(AstType *type) {
     return type;
 }
 
+/* `lastclass` as a default value: at each call it becomes the name of the
+ * previous argument's type, pointers taken off - `ClassRep(Fs)` passes
+ * "CTask". This one node marks it until the call fills it in. */
+static Ast parse_lastclass_node;
+static Ast *parse_lastclass_marker = &parse_lastclass_node;
+
+static Ast *parseLastClassName(Cctrl *cc, Ast *prev) {
+    char *name = "U0";
+    if (prev && prev->type) {
+        AstType *t = prev->type;
+        while ((t->kind == AST_TYPE_POINTER || t->kind == AST_TYPE_ARRAY) &&
+               t->ptr) {
+            t = t->ptr;
+        }
+        name = t->clsname ? t->clsname->data : astTypeToString(t);
+    }
+    int len = (int)strlen(name);
+    return cctrlGetOrSetString(cc, name, len, len + 1);
+}
+
+static void parseFillLastClass(Cctrl *cc, Vec *argv) {
+    for (u64 i = 0; argv && i < argv->size; ++i) {
+        if (argv->entries[i] == parse_lastclass_marker) {
+            argv->entries[i] = parseLastClassName(cc,
+                    i > 0 ? (Ast *)argv->entries[i - 1] : NULL);
+        }
+    }
+}
+
 Ast *parseDefaultFunctionParam(Cctrl *cc, Ast *var) {
     if (var->type->kind == AST_TYPE_ARRAY) {
         cctrlRaiseException(cc,"Cannot have a default value of type array");
+    }
+    Lexeme *peek = cctrlTokenPeek(cc);
+    if (peek && peek->tk_type == TK_IDENT && peek->len == 9 &&
+        !memcmp(peek->start, "lastclass", 9)) {
+        cctrlTokenGet(cc);
+        parse_lastclass_node.kind = AST_STRING;
+        parse_lastclass_node.type = astMakePointerType(ast_u8_type);
+        return astFunctionDefaultParam(var, parse_lastclass_marker);
     }
     Ast *init = parseExpr(cc,16);
     return astFunctionDefaultParam(var,init);
@@ -1113,7 +1150,7 @@ static void parseFunctionArgumentCheck(Cctrl *cc, Ast *def, Vec *argv, char *fna
  * parseFunctionArgumentCheck has validated counts/types, so any still-missing
  * position past this point is one the check let through (e.g. inline-only
  * mismatches) and we silently leave alone rather than splice in NULL. */
-static void parseFlattenDefaultArgs(Ast *def, Vec *argv) {
+static void parseFlattenDefaultArgs(Cctrl *cc, Ast *def, Vec *argv) {
     if (!def || !argv) {
         return;
     }
@@ -1146,6 +1183,7 @@ static void parseFlattenDefaultArgs(Ast *def, Vec *argv) {
         if (in_bounds) argv->entries[i] = def_ast;
         else           vecPush(argv, def_ast);
     }
+    parseFillLastClass(cc, argv);
 }
 
 /* Wrap any fixed-parameter argument that crosses the int/float boundary
@@ -1492,7 +1530,7 @@ Ast *parseFunctionArguments(Cctrl *cc, char *fname, int len, s64 terminator) {
 
     if (maybe_fn) {
         parseFunctionArgumentCheck(cc,maybe_fn,argv,fname,len);
-        parseFlattenDefaultArgs(maybe_fn, argv);
+        parseFlattenDefaultArgs(cc, maybe_fn, argv);
         parseCoerceArgs(maybe_fn, argv);
         parsePrintfFormatCheck(cc, maybe_fn, argv, fname, len,
                                fmt_line, fmt_col, fmt_len);
@@ -1666,7 +1704,7 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
                     && parseIsFunction(ast)) {
                 Vec *argv = astVecNew();
                 parseFunctionArgumentCheck(cc,ast,argv,ast->fname->data,ast->fname->len);
-                parseFlattenDefaultArgs(ast, argv);
+                parseFlattenDefaultArgs(cc, ast, argv);
                 if (ast->kind == AST_ASM_FUNC_BIND || ast->kind == AST_ASM_FUNCDEF) {
                     return astAsmFunctionCall(ast->type->rettype,
                             aoStrDup(ast->asmfname),argv);
@@ -2041,8 +2079,62 @@ Ast *parseBitfieldUpdate(Cctrl *cc, Ast *lhs, int is_assign, AstBinOp op,
     return res;
 }
 
+/* TempleOS reads an integer's parts as members: `x.u8[1]` is its second
+ * byte, `x.i16[0]` its low half, `x.u64` all of it unsigned. A part as
+ * wide as the integer is a value; a narrower one is an array of them.
+ * Returns NULL when `tok` names no part. */
+static Ast *parseIntSubField(Cctrl *cc, Ast *var, Lexeme *tok) {
+    if (tok->tk_type != TK_IDENT || tok->len < 2 || tok->len > 3) return NULL;
+    char sign = tok->start[0];
+    if (sign != 'u' && sign != 'i') return NULL;
+    int bits = atoi(tok->start + 1);
+    char digits[4] = {0};
+    memcpy(digits, tok->start + 1, tok->len - 1);
+    if (strcmp(digits, "8") && strcmp(digits, "16") &&
+        strcmp(digits, "32") && strcmp(digits, "64")) return NULL;
+
+    int size = bits / 8;
+    if (size > var->type->size) {
+        cctrlRaiseException(cc, "`%.*s` is wider than the %d byte integer it "
+                "is part of", tok->len, tok->start, var->type->size);
+    }
+    if (var->kind != AST_LVAR && var->kind != AST_GVAR &&
+        var->kind != AST_CLASS_REF &&
+        !(var->kind == AST_UNOP && var->unop == AST_UN_OP_DEREF)) {
+        cctrlRaiseException(cc, "`.%.*s` needs a variable, not a value",
+                tok->len, tok->start);
+    }
+    AstType *part;
+    switch (size) {
+        case 1: part = sign == 'u' ? ast_u8_type : ast_i8_type; break;
+        case 2: part = sign == 'u' ? ast_u16_type : ast_i16_type; break;
+        case 4: part = sign == 'u' ? ast_u32_type : ast_i32_type; break;
+        default:
+            part = astTypeCopy(ast_int_type);
+            part->issigned = sign == 'i';
+            break;
+    }
+    part = astTypeCopy(part);
+    AstType *ptr_type = astMakePointerType(part);
+    Ast *addr = astUnaryOperator(astMakePointerType(var->type),
+                                 AST_UN_OP_ADDR_OF, var);
+    Ast *ptr = astCast(addr, ptr_type);
+    if (size == var->type->size) {
+        return astUnaryOperator(part, AST_UN_OP_DEREF, ptr);
+    }
+    return ptr;
+}
+
 Ast *parseGetClassField(Cctrl *cc, Ast *cls) {
     AstType *type;
+    if (astIsIntType(cls->type) && !(cc->flags & CCTRL_C_SOURCE)) {
+        Lexeme *part_tok = cctrlTokenPeek(cc);
+        Ast *part = part_tok ? parseIntSubField(cc, cls, part_tok) : NULL;
+        if (part) {
+            cctrlTokenGet(cc);
+            return part;
+        }
+    }
     if (!parseIsClassOrUnion(cls->type->kind)) {
         char *type_str = astTypeToString(cls->type);
         char *var_str = astLValueToString(cls,0);
@@ -2375,6 +2467,7 @@ static Ast *parseCallValue(Cctrl *cc, Ast *fn) {
     }
     Ast *sig = astFunctionPtr(ft, (char *)expr_call, len, ft->params);
     Vec *argv = parseArgv(cc,sig,')',(char *)expr_call,len);
+    parseFillLastClass(cc, argv);
     parseFunctionArgumentCheck(cc,sig,argv,(char *)expr_call,len);
     parseCoerceArgs(sig, argv);
     return astFunctionPtrCall(ft->rettype,(char *)expr_call,len,argv,callee);

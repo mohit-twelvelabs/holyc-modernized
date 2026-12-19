@@ -160,6 +160,16 @@ typedef struct Cctrl {
 
     /* For parsing a switch */
     Ast *tmp_default_case;
+    /* The switch's condition, held in a local, and a TempleOS sub-switch
+     * (`start:` ... `end:`) being parsed: its labels, the code after
+     * `start:`, the first of its cases and the `break` it replaced */
+    Ast *sw_tmp;
+    int sw_tmp_used;
+    AoStr *sub_start_label;
+    AoStr *sub_end_label;
+    List *sub_start_stmts;
+    int sub_first_case;
+    AoStr *sub_saved_break;
 
     /* Function being parsed */
     Ast *tmp_func;

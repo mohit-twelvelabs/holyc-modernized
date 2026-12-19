@@ -243,6 +243,10 @@ typedef struct AstFieldPad {
 /* The declaration of a `static` local, hoisted onto cc->ast_list ahead
  * of its function (hcc -baptize puts it back in the function) */
 #define AST_FLAG_STATIC_LOCAL (1<<6)
+/* An AST_BREAK in a TempleOS sub-switch: it leaves the way a `break`
+ * does, running scope cleanups, but lands on the label in `slabel` (the
+ * code after `end:`) rather than after the switch */
+#define AST_FLAG_BREAK_TO_LABEL (1<<7)
 
 
 /* AST_LVAR.pinned_kind values. */

@@ -1974,7 +1974,14 @@ Ast *parseBreakStatement(Cctrl *cc) {
     if (cc->tmp_loop_end == NULL) {
         cctrlRaiseException(cc,"Floating break, not inside a breakable statement");
     }
-    Ast *ast = astBreak(cc->tmp_loop_end);
+    Ast *ast;
+    if (cc->sub_end_label && cc->tmp_loop_end == cc->sub_end_label) {
+        /* In a sub-switch `break` runs the code after `end:` */
+        ast = astBreak(cc->sub_end_label);
+        ast->flags |= AST_FLAG_BREAK_TO_LABEL;
+    } else {
+        ast = astBreak(cc->tmp_loop_end);
+    }
     cctrlTokenExpect(cc,';');
     return ast;
 }
@@ -2156,6 +2163,10 @@ Ast *parseCaseLabel(Cctrl *cc, Lexeme *tok) {
 
 Ast *parseDefaultStatement(Cctrl *cc) {
     cctrlTokenExpect(cc,':');
+    if (cc->sub_end_label) {
+        cctrlRaiseException(cc, "`default:` between `start:` and `end:` is "
+                                "not supported; put it outside the sub-switch");
+    }
     if (cc->tmp_default_case) {
         cctrlRaiseException(cc,"Duplicate default case");
     }
@@ -2182,6 +2193,112 @@ Ast *parseDefaultStatement(Cctrl *cc) {
     } while (1);
 
     return cc->tmp_default_case;
+}
+
+static int parseNextIsCaseOrEnd(Cctrl *cc) {
+    Lexeme *p = cctrlTokenPeek(cc);
+    if (!p || tokenPunctIs(p, '}')) return 1;
+    if (p->tk_type == TK_KEYWORD &&
+        (p->i64 == KW_CASE || p->i64 == KW_DEFAULT)) return 1;
+    return 0;
+}
+
+/* TempleOS sub-switch. In
+ *
+ *   start: "[";  case 4: "Four"; break;  case 5: "Five"; break;
+ *   end:   "]";  break;
+ *
+ * reaching case 4 or 5 runs the code after `start:` first, and their
+ * `break` runs the code after `end:`. Each of those cases is entered by
+ * a jump to the start code, which then tests the value again and jumps
+ * to the case's own code; the end code follows the last of them. */
+static Ast *parseSubSwitch(Cctrl *cc, int is_start) {
+    cctrlTokenExpect(cc, ':');
+    if (is_start) {
+        if (cc->sub_end_label) {
+            cctrlRaiseException(cc, "A sub-switch `start:` inside another "
+                                    "is not supported");
+        }
+        cc->sub_start_label = astMakeLabel();
+        cc->sub_end_label = astMakeLabel();
+        cc->sub_start_stmts = astListNew();
+        cc->sub_first_case = (int)cc->tmp_case_list->size;
+        while (!parseNextIsCaseOrEnd(cc)) {
+            Ast *s = parseStatement(cc);
+            if (s) listAppend(cc->sub_start_stmts, s);
+        }
+        cc->sub_saved_break = cc->tmp_loop_end;
+        cc->tmp_loop_end = cc->sub_end_label;
+        cc->sw_tmp_used = 1;
+        return astLabel(astMakeLabel());
+    }
+
+    if (!cc->sub_end_label) {
+        cctrlRaiseException(cc, "`end:` without a `start:` in this switch");
+    }
+    AoStr *start_label = cc->sub_start_label, *end_label = cc->sub_end_label;
+    cc->tmp_loop_end = cc->sub_saved_break;
+    cc->sub_start_label = cc->sub_end_label = NULL;
+
+    int first = cc->sub_first_case, last = (int)cc->tmp_case_list->size - 1;
+    if (last < first) {
+        cctrlRaiseException(cc, "A sub-switch needs a `case` between "
+                                "`start:` and `end:`");
+    }
+
+    /* The end code: up to the `break` (or `return`, `goto`) that ends it */
+    List *end_stmts = astListNew();
+    while (!parseNextIsCaseOrEnd(cc)) {
+        Ast *s = parseStatement(cc);
+        if (!s) continue;
+        listAppend(end_stmts, s);
+        if (s->kind == AST_BREAK || s->kind == AST_RETURN ||
+            s->kind == AST_GOTO) break;
+    }
+
+    int n = last - first + 1;
+    AoStr **body = (AoStr **)malloc(sizeof(AoStr *) * n);
+    for (int i = 0; i < n; i++) body[i] = astMakeLabel();
+
+    for (int i = first; i <= last; i++) {
+        Ast *c = (Ast *)cc->tmp_case_list->entries[i];
+        List *stmts = astListNew();
+        listAppend(stmts, astGoto(aoStrDup(start_label)));
+        if (i == first) {
+            listAppend(stmts, astLabel(aoStrDup(start_label)));
+            listForEach(cc->sub_start_stmts) listAppend(stmts, it->value);
+            for (int j = first; j <= last; j++) {
+                Ast *cj = (Ast *)cc->tmp_case_list->entries[j];
+                int err = 0;
+                Ast *test;
+                if (cj->case_begin == cj->case_end) {
+                    test = astBinaryOp(AST_BIN_OP_EQ, cc->sw_tmp,
+                                       astI64Type(cj->case_begin), &err);
+                } else {
+                    test = astBinaryOp(AST_BIN_OP_LOG_AND,
+                        astBinaryOp(AST_BIN_OP_GE, cc->sw_tmp,
+                                    astI64Type(cj->case_begin), &err),
+                        astBinaryOp(AST_BIN_OP_LE, cc->sw_tmp,
+                                    astI64Type(cj->case_end), &err), &err);
+                }
+                listAppend(stmts, astIf(test,
+                            astGoto(aoStrDup(body[j - first])), NULL));
+            }
+        }
+        listAppend(stmts, astLabel(aoStrDup(body[i - first])));
+        listForEach(c->case_asts) listAppend(stmts, it->value);
+        if (i < last) {
+            /* falling off the end runs on into the next case's code */
+            listAppend(stmts, astGoto(aoStrDup(body[i - first + 1])));
+        } else {
+            listAppend(stmts, astLabel(aoStrDup(end_label)));
+            listForEach(end_stmts) listAppend(stmts, it->value);
+        }
+        c->case_asts = stmts;
+    }
+    free(body);
+    cc->sub_start_stmts = NULL;
+    return astLabel(astMakeLabel());
 }
 
 Ast *parseSwitchStatement(Cctrl *cc) {
@@ -2229,8 +2346,36 @@ Ast *parseSwitchStatement(Cctrl *cc) {
     tmp = astLVar(cond->type, tmp_name->data, tmp_name->len);
     listAppend(cc->tmp_locals,tmp);
 
+    /* A switch inside has its own sub-switch, if any */
+    Ast *saved_sw_tmp = cc->sw_tmp;
+    int saved_sw_tmp_used = cc->sw_tmp_used;
+    AoStr *saved_start = cc->sub_start_label, *saved_end = cc->sub_end_label;
+    List *saved_start_stmts = cc->sub_start_stmts;
+    int saved_first = cc->sub_first_case;
+    AoStr *saved_sub_break = cc->sub_saved_break;
+    cc->sw_tmp = tmp;
+    cc->sw_tmp_used = 0;
+    cc->sub_start_label = cc->sub_end_label = NULL;
+    cc->sub_start_stmts = NULL;
+
     parseStatement(cc);
     aoStrRelease(tmp_name);
+
+    if (cc->sub_end_label) {
+        cctrlRaiseException(cc, "`start:` without its `end:` in a switch");
+    }
+    if (cc->sw_tmp_used) {
+        /* The sub-switch tests the value again: keep it */
+        cond = astDecl(tmp, cond);
+        cond->type = tmp->type;
+    }
+    cc->sw_tmp = saved_sw_tmp;
+    cc->sw_tmp_used = saved_sw_tmp_used;
+    cc->sub_start_label = saved_start;
+    cc->sub_end_label = saved_end;
+    cc->sub_start_stmts = saved_start_stmts;
+    cc->sub_first_case = saved_first;
+    cc->sub_saved_break = saved_sub_break;
 
     Ast *switch_ast = astSwitch(
         cond,
@@ -2455,6 +2600,12 @@ static_named:;
 
     /* Hacked in goto label ;) */
     peek = cctrlTokenPeek(cc);
+    if (tok->tk_type == TK_IDENT && tokenPunctIs(peek,':') &&
+        cc->tmp_case_list && !(cc->flags & CCTRL_C_SOURCE) &&
+        ((tok->len == 5 && !memcmp(tok->start, "start", 5)) ||
+         (tok->len == 3 && !memcmp(tok->start, "end", 3)))) {
+        return parseSubSwitch(cc, tok->len == 5);
+    }
     if (tok->tk_type == TK_IDENT && tokenPunctIs(peek,':')) {
         label = createFunctionLevelGotoLabel(cc,tok);
         ret = astLabel(label);

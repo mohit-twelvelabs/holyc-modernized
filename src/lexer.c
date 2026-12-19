@@ -892,6 +892,8 @@ static int countNumberLen(Lexer *l, char *ptr, int *isfloat, int *ishex,
             break;
 
         case '.':
+            /* `case 4...7:` - the number ends at the `...` */
+            if (ptr[1] == '.' && ptr[2] == '.') goto number_done;
             if (*isfloat) {
                 *err = 1;
                 return -1;
@@ -923,6 +925,7 @@ static int countNumberLen(Lexer *l, char *ptr, int *isfloat, int *ishex,
         }
         ptr++;
     }
+number_done:
 
     /* `1e-5` is a float even without a `.` */
     if (seen_e && !*ishex) {

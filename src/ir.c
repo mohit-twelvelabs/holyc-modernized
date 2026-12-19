@@ -3159,7 +3159,14 @@ static void irSwTree(IrCtx *ctx, IrValue *cond, IrSwCase *cs, int from,
 
 void irLowerSwitch(IrCtx *ctx, Ast *ast) {
     /* Tests, not a jump table: in turn, or for many cases a tree of them */
-    IrValue *cond = irExpr(ctx, ast->switch_cond);
+    /* A sub-switch keeps the value in a local: `I64 tmp = cond` */
+    IrValue *cond;
+    if (ast->switch_cond->kind == AST_DECL) {
+        irLowerDecl(ctx, ast->switch_cond);
+        cond = irExpr(ctx, ast->switch_cond->declvar);
+    } else {
+        cond = irExpr(ctx, ast->switch_cond);
+    }
     int n = ast->cases ? (int)ast->cases->size : 0;
 
     IrBlock *end_block = irBlockNew();
@@ -3182,6 +3189,9 @@ void irLowerSwitch(IrCtx *ctx, Ast *ast) {
      * case's test and reaches default, as it should. Anything else, or
      * a handful of cases, is tested in source order. */
     AstType *ct = ast->switch_cond ? ast->switch_cond->type : NULL;
+    if (ast->switch_cond && ast->switch_cond->kind == AST_DECL) {
+        ct = ast->switch_cond->declvar->type;
+    }
     /* Below about 8 cases a chain is as fast: the split's branch costs
      * what it saves (measured, src/bench interp: 5 cases, 8% slower) */
     int tree = n > 8 && ct && astIsIntType(ct) && ct->size > 0;
@@ -3399,6 +3409,10 @@ void irLowerAst(IrCtx *ctx, Ast *ast) {
             IrLoopCtx *lc = irCurLoopCtx(ctx);
             if (!lc) loggerPanic("break outside a loop\n");
             irRunCleanupsTo(ctx, lc->scope_depth);
+            if (ast->flags & AST_FLAG_BREAK_TO_LABEL) {
+                irLowerGoto(ctx, ast);
+                break;
+            }
             IrInstr *j = irJump(ctx->cur_func, ctx->cur_block, lc->break_block);
             irBlockAddInstr(ctx, j);
             break;
