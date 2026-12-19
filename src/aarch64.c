@@ -57,6 +57,10 @@ typedef struct {
     IrBlock *next_block;
     int omit_frame;
     uint32_t aligned_frame; /* what the prologue subtracted from sp */
+    /* sp stays at x29 - aligned_frame for the whole body, so a slot
+     * may be addressed from either. Not with an `asm {}` block, which
+     * is free to move sp. */
+    int sp_frame_ok;
     /* Outgoing-argument area at [sp, out_area): sized once for the
      * largest call, so no call moves sp. Callee saves sit above it. */
     int out_area;
@@ -413,15 +417,40 @@ static int a64FrameIdxReg(int value_reg) {
     return value_reg == A_X9 ? A_X10 : A_X9;
 }
 
-static JFrameForm a64FrameForm(A64Ctx *ctx, int loff, int size,
-                               int idx) {
-    if (loff >= -256 && loff <= 255) return JFRAME_UNSCALED;
-    if (loff >= 0) {
-        int step = (size == 1) ? 1 : (size == 2) ? 2 : (size == 4) ? 4 : 8;
-        int max  = step * 4095;
-        if ((loff % step) == 0 && loff <= max) return JFRAME_SCALED;
+/* The base register of a frame access: x29 normally, sp when the slot
+ * is out of x29's reach - see a64FrameForm. */
+static AsmOperand a64FrameBase(int base) {
+    return base == A_SP ? mir_sp() : mir_x(A_FP);
+}
+
+/* `*loff` and `*base` come back as the displacement and base register
+ * the access should use.
+ *
+ * Slots sit BELOW x29, and a negative displacement has only the imm9
+ * form, so past 256 bytes every access used to materialise its offset
+ * first: `movn x9, #3439; ldr x11, [x29, x9]`, two instructions for one
+ * spill. The same slot is a small POSITIVE distance above sp, which the
+ * scaled imm12 form reaches up to 32 KB away - one instruction, as
+ * clang spills. Lua's luaV_execute, whose frame is 3.5 KB, did 548 of
+ * its 600 stack stores the long way. */
+static JFrameForm a64FrameForm(A64Ctx *ctx, int *loff, int size,
+                               int idx, int *base) {
+    *base = A_FP;
+    if (*loff >= -256 && *loff <= 255) return JFRAME_UNSCALED;
+    int step = (size == 1) ? 1 : (size == 2) ? 2 : (size == 4) ? 4 : 8;
+    int max  = step * 4095;
+    if (*loff >= 0) {
+        if ((*loff % step) == 0 && *loff <= max) return JFRAME_SCALED;
     }
-    a64MovImm(ctx, idx, (s64)loff);
+    if (ctx->sp_frame_ok) {
+        s64 spoff = (s64)ctx->aligned_frame + *loff;
+        if (spoff >= 0 && (spoff % step) == 0 && spoff <= max) {
+            *loff = (int)spoff;
+            *base = A_SP;
+            return JFRAME_SCALED;
+        }
+    }
+    a64MovImm(ctx, idx, (s64)*loff);
     return JFRAME_REGOFF;
 }
 
@@ -430,7 +459,8 @@ static JFrameForm a64FrameForm(A64Ctx *ctx, int loff, int size,
 static void a64FrameLoad(A64Ctx *ctx, int reg, int size, int loff) {
     MirFn *m = ctx->mir;
     int fidx = a64FrameIdxReg(reg);
-    JFrameForm form = a64FrameForm(ctx, loff, size, fidx);
+    int fbase;
+    JFrameForm form = a64FrameForm(ctx, &loff, size, fidx, &fbase);
     if (form == JFRAME_REGOFF) {
         /* The word load sign-extends like the other two forms. Without
          * the sxtw an `int` slot more than 256 bytes below fp read back
@@ -468,19 +498,19 @@ static void a64FrameLoad(A64Ctx *ctx, int reg, int size, int loff) {
     switch (size) {
     case 1:
         a64MirLine(ctx, mir2(m, A64MN_LDRB, mir_w(reg),
-                             mir_mem(mir_x(A_FP), loff)));
+                             mir_mem(a64FrameBase(fbase), loff)));
         break;
     case 2:
         a64MirLine(ctx, mir2(m, A64MN_LDRH, mir_w(reg),
-                             mir_mem(mir_x(A_FP), loff)));
+                             mir_mem(a64FrameBase(fbase), loff)));
         break;
     case 4:
         a64MirLine(ctx, mir2(m, A64MN_LDRSW, mir_x(reg),
-                             mir_mem(mir_x(A_FP), loff)));
+                             mir_mem(a64FrameBase(fbase), loff)));
         break;
     default:
         a64MirLine(ctx, mir2(m, A64MN_LDR, mir_x(reg),
-                             mir_mem(mir_x(A_FP), loff)));
+                             mir_mem(a64FrameBase(fbase), loff)));
         break;
     }
 }
@@ -500,7 +530,8 @@ static void a64FrameLoadSx(A64Ctx *ctx, int reg, int size, int loff) {
 static void a64FrameStore(A64Ctx *ctx, int reg, int size, int loff) {
     MirFn *m = ctx->mir;
     int fidx = a64FrameIdxReg(reg);
-    JFrameForm form = a64FrameForm(ctx, loff, size, fidx);
+    int fbase;
+    JFrameForm form = a64FrameForm(ctx, &loff, size, fidx, &fbase);
     if (form == JFRAME_REGOFF) {
         int mn = size == 1 ? A64MN_STRB : size == 2 ? A64MN_STRH : A64MN_STR;
         a64MirLine(ctx, mir2(m, mn, a64MirGp(a64MirIs64(size), reg),
@@ -516,7 +547,7 @@ static void a64FrameStore(A64Ctx *ctx, int reg, int size, int loff) {
     }
     int mn = size == 1 ? A64MN_STRB : size == 2 ? A64MN_STRH : A64MN_STR;
     a64MirLine(ctx, mir2(m, mn, a64MirGp(a64MirIs64(size), reg),
-                         mir_mem(mir_x(A_FP), loff)));
+                         mir_mem(a64FrameBase(fbase), loff)));
 }
 
 /* A struct's last register holds whatever is left of it, and 3, 5, 6 and 7
@@ -561,7 +592,8 @@ static void a64FpFrameLoad(A64Ctx *ctx, int dreg, int size, int loff) {
     MirFn *m = ctx->mir;
     /* The value is in a D register, so x9 can never be it. */
     int fidx = A_X9;
-    JFrameForm form = a64FrameForm(ctx, loff, size, fidx);
+    int fbase;
+    JFrameForm form = a64FrameForm(ctx, &loff, size, fidx, &fbase);
     if (form == JFRAME_REGOFF) {
         a64MirLine(ctx, mir2(m, A64MN_LDR, a64MirFp(size == 8, dreg),
                              mir_mem_idx(mir_x(A_FP), mir_x(fidx), 0)));
@@ -572,21 +604,22 @@ static void a64FpFrameLoad(A64Ctx *ctx, int dreg, int size, int loff) {
      * or unaligned offset. The old materialise-into-x9 dance predates
      * the dispatch layer growing that fallback. */
     a64MirLine(ctx, mir2(m, A64MN_LDR, a64MirFp(size == 8, dreg),
-                         mir_mem(mir_x(A_FP), loff)));
+                         mir_mem(a64FrameBase(fbase), loff)));
 }
 
 static void a64FpFrameStore(A64Ctx *ctx, int dreg, int size, int loff) {
     MirFn *m = ctx->mir;
     /* The value is in a D register, so x9 can never be it. */
     int fidx = A_X9;
-    JFrameForm form = a64FrameForm(ctx, loff, size, fidx);
+    int fbase;
+    JFrameForm form = a64FrameForm(ctx, &loff, size, fidx, &fbase);
     if (form == JFRAME_REGOFF) {
         a64MirLine(ctx, mir2(m, A64MN_STR, a64MirFp(size == 8, dreg),
                              mir_mem_idx(mir_x(A_FP), mir_x(fidx), 0)));
         return;
     }
     a64MirLine(ctx, mir2(m, A64MN_STR, a64MirFp(size == 8, dreg),
-                         mir_mem(mir_x(A_FP), loff)));
+                         mir_mem(a64FrameBase(fbase), loff)));
 }
 
 /* See aarch64IdxScaled in aarch64.c. The register-offset encoding has
@@ -3350,6 +3383,7 @@ static int a64EmitFunctionBody(HccJit *jit, Ast *ast, IrFunction *fn,
     ctx.fn = fn;
     ctx.ast = ast;
     ctx.omit_frame = omit_frame;
+    ctx.sp_frame_ok = !omit_frame && !irFnHasOp(fn, IR_ASM);
     ctx.out_area = out_area;
     ctx.uses_va_start = uses_va_start;
     ctx.va_save_off = va_save_off;

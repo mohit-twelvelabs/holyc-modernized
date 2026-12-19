@@ -516,6 +516,8 @@ mir_peephole_load_ext_test(TestCtx *T)
     mir2(fn, A64MN_SXTW, mir_x(5), mir_w(5));           /* -> ldrsw */
     mir2(fn, A64MN_LDR, mir_w(6), mir_mem(mir_x(1), 8));
     mir2(fn, A64MN_SXTW, mir_x(6), mir_w(6));           /* -> ldrsw */
+    mir2(fn, A64MN_LDUR, mir_w(9), mir_mem(mir_x(29), -12));
+    mir2(fn, A64MN_SXTW, mir_x(9), mir_w(9));           /* -> ldrsw */
     mir2(fn, A64MN_LDR, mir_w(7), mir_mem(mir_x(1), 8));
     mir2(fn, A64MN_SXTW, mir_x(8), mir_w(7));           /* NOT: other reg */
     mir2(fn, A64MN_LDRB, mir_w(2), mir_mem(mir_x(1), 3));
@@ -528,6 +530,7 @@ mir_peephole_load_ext_test(TestCtx *T)
     mir_fn_peephole_arm64(fn, 0);
     return mir_roundtrip(T, fn, "ldrsw x5, [x14, x11, lsl #2]\n"
                                 "ldrsw x6, [x1, #8]\n"
+                                "ldrsw x9, [x29, #-12]\n"
                                 "ldr w7, [x1, #8]\n"
                                 "sxtw x8, w7\n"
                                 "ldrb w2, [x1, #3]\n"

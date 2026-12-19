@@ -189,13 +189,18 @@ static int mir_store_load_pair(const AsmLine *st, const AsmLine *ld) {
            mir_simple_mem_eq(&st->operands[1], &ld->operands[1]);
 }
 
-/* `ldr wA, [m]` then `sxtw xA, wA`: the pair `ldrsw xA, [m]` does in
- * one. Plain addressing only - no writeback and no literal label -
- * which `ldrsw` takes in every form `ldr w` does. */
+/* `ldr wA, [m]` (or `ldur`) then `sxtw xA, wA`: the pair `ldrsw xA,
+ * [m]` does in one - for a negative offset the encoder and the system
+ * assembler both pick its unscaled form, ldursw. Plain addressing only
+ * - no writeback and no literal label - which `ldrsw` takes in every
+ * form `ldr w` does. */
 static int mir_is_ldr_sxtw(const AsmLine *ld, const AsmLine *ext) {
     if (ld->kind != AINS_INSTR || ext->kind != AINS_INSTR) return 0;
-    if (ld->mnemonic_id != A64MN_LDR || ext->mnemonic_id != A64MN_SXTW)
+    if ((ld->mnemonic_id != A64MN_LDR && ld->mnemonic_id != A64MN_LDUR) ||
+        ext->mnemonic_id != A64MN_SXTW)
+    {
         return 0;
+    }
     if (ld->n_operands != 2 || ext->n_operands != 2) return 0;
     const AsmOperand *r = &ld->operands[0], *m = &ld->operands[1];
     if (!mir_is_reg(r, AR_A64_W) || m->kind != AOP_MEM || !m->has_base ||
