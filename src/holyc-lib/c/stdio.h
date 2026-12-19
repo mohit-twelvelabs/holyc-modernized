@@ -22,6 +22,11 @@ extern FILE *stderr;
 #define EOF (-1)
 #define BUFSIZ 1024
 #define FILENAME_MAX 1024
+#ifdef __APPLE__
+#define L_tmpnam 1024
+#else
+#define L_tmpnam 20
+#endif
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -76,6 +81,7 @@ int fileno(FILE *f);
 int setvbuf(FILE *f, char *buf, int mode, size_t size);
 void setbuf(FILE *f, char *buf);
 FILE *tmpfile(void);
+char *tmpnam(char *s);
 
 int remove(const char *path);
 int rename(const char *from, const char *to);
