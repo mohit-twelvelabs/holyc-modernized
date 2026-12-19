@@ -63,6 +63,7 @@ MapType map_cstring_builtin_lexer_type = {
 
 /* prototypes */
 
+static int lexInC(Lexer *l);
 static Arena lexeme_arena;
 static int lexeme_arena_init = 0;
 
@@ -201,6 +202,9 @@ static LexerType lexer_types[] = {
     {"__inline__", KW_INLINE},
     {"__volatile__", KW_VOLATILE},
     {"__volatile", KW_VOLATILE},
+    /* GNU spellings of C's typeof: uthash's DECLTYPE is `(__typeof(x))` */
+    {"__typeof",   KW_C_TYPEOF},
+    {"__typeof__", KW_C_TYPEOF},
 };
 
 
@@ -601,6 +605,7 @@ AoStr *lexemeToAoStr(Lexeme *tok) {
                 case KW_SIZEOF:      aoStrCatPrintf(str,"sizeof");  break;
                 case KW_ALIGNOF:     aoStrCatPrintf(str,"alignof"); break;
                 case KW_TYPEOF:      aoStrCatPrintf(str,"typeof");  break;
+                case KW_C_TYPEOF:    aoStrCatPrintf(str,"typeof");  break;
                 case KW_RETURN:      aoStrCatPrintf(str,"return");  break;
                 case KW_TRY:         aoStrCatPrintf(str,"try");     break;
                 case KW_CATCH:       aoStrCatPrintf(str,"catch");   break;
@@ -1331,6 +1336,26 @@ static int lexCore(Lexer *l, Lexeme *le) {
             case '8':
             case '9':
                 if ((tk_type = lexNumeric(l,0)) == -1) {
+                    /* In a directive any pp-number is a token, used or
+                     * not: `#define UTHASH_VERSION 2.3.0`. It stays one
+                     * word, so `#` spells it back and code that uses
+                     * it as a number gets an error there. */
+                    if (l->flags & CCF_PP_BODY) {
+                        char *p = start + 1;
+                        while (isalnum((unsigned char)*p) || *p == '_' ||
+                               *p == '.' ||
+                               ((*p == '+' || *p == '-') &&
+                                (p[-1] == 'e' || p[-1] == 'E' ||
+                                 p[-1] == 'p' || p[-1] == 'P'))) {
+                            p++;
+                        }
+                        l->ptr = p;
+                        le->tk_type = TK_IDENT;
+                        le->start = start;
+                        le->len = (int)(p - start);
+                        le->line = l->lineno;
+                        return 1;
+                    }
                     lexRaise(l, "malformed numeric literal");
                 }
                 le->len = l->cur_strlen;
@@ -1566,6 +1591,18 @@ static int lexCore(Lexer *l, Lexeme *le) {
                 return 1;
 
             case '\\':
+                /* A line splice in ordinary code joins the lines, as in
+                 * a macro: http-parser continues an initialiser with
+                 * `(1<<UF_QUERY) |\` */
+                if (!(l->flags & (CCF_ACCEPT_NEWLINES|CCF_ACCEPT_WHITESPACE)) &&
+                    (*l->ptr == '\n' ||
+                     (*l->ptr == '\r' && l->ptr[1] == '\n'))) {
+                    if (*l->ptr == '\r') lexNextChar(l);
+                    lexNextChar(l);
+                    l->lineno++;
+                    l->line_start_ptr = l->ptr;
+                    break;
+                }
                 lexemeAssignOp(le,start,1,'\\',l->lineno);
                 return 1;
 
@@ -1818,6 +1855,18 @@ void lexInclude(Lexer *l) {
         {
             AoStr *rel = aoStrDupRaw(next.start, next.len);
             AoStr *found = lexSearchIncludeDirs(rel->data);
+            /* then where `<x>` looks, as C says: hcc's own headers
+             * (`#include "limits.h"` in sds.c means <limits.h>) */
+            if (!found) {
+                AoStr *own[2] = {
+                    aoStrPrintf("%s/%s", l->builtin_root, rel->data),
+                    aoStrPrintf("%s/hcc-c/%s", l->builtin_root, rel->data),
+                };
+                for (int k = 0; k < 2; ++k) {
+                    if (!found && access(own[k]->data, R_OK) == 0) found = own[k];
+                    else aoStrRelease(own[k]);
+                }
+            }
             if (!found) found = lexSearchIncludeDirsAfter(rel->data);
             aoStrRelease(rel);
             if (found) {
@@ -1839,7 +1888,15 @@ push:
         AoStr *last = l->pp_log_paths->entries[l->pp_log_paths->size - 1];
         if (last->len == 0) aoStrCatLen(last, include_path->data, include_path->len);
     }
-    if (!setHas(l->seen_files,include_path->data)) {
+    /* HolyC includes a file once. C reads a header every time it is
+     * included and leaves it to the header's own guards: lz4hc.h includes
+     * lz4.h again after `#define LZ4_STATIC_LINKING_ONLY`, for the part of
+     * it that only then applies */
+    int c_header = lexInC(l) && include_path->len >= 2 &&
+                   include_path->data[include_path->len - 2] == '.' &&
+                   (include_path->data[include_path->len - 1] == 'h' ||
+                    include_path->data[include_path->len - 1] == 'c');
+    if (c_header || !setHas(l->seen_files,include_path->data)) {
         lexPushFile(l,include_path);
     } else {
         aoStrRelease(include_path);
@@ -2115,7 +2172,7 @@ static int ppTryExpand(Lexer *l, Map *defs, PPMacro *m, Lexeme *name);
 /* Collect `( a, b, ... )` after a function-like macro's name. Returns
  * NULL - with the lookahead pushed back - when the name is not followed
  * by `(`, in which case it is not an invocation. */
-static Vec *ppCollectArgs(Lexer *l, PPMacro *m, Lexeme *name) {
+static Vec *ppCollectArgs(Lexer *l, PPMacro *m, Lexeme *name, int *end_line) {
     Lexeme *t = ppRaw(l);
     if (!t || !tokenPunctIs(t, '(')) {
         if (t) vecPush(l->pp_pending, t);
@@ -2137,6 +2194,7 @@ static Vec *ppCollectArgs(Lexer *l, PPMacro *m, Lexeme *name) {
         } else if (tokenPunctIs(t, ')')) {
             if (depth == 0) {
                 vecPush(args, cur);
+                *end_line = t->line;
                 break;
             }
             depth--;
@@ -2172,8 +2230,10 @@ static void ppPushAll(Vec *out, Vec *in, Lexeme *site) {
     }
 }
 
+/* end_line: where the call's `)` is. As in cc, __LINE__ in the body of
+ * a call spread over lines is that line, not the macro name's. */
 static void ppSubstitute(Lexer *l, Map *defs, PPMacro *m, Vec *args,
-                         Lexeme *site, Vec *out)
+                         Lexeme *site, int end_line, Vec *out)
 {
     Vec *body = m->body;
     u64 n = body->size;
@@ -2250,7 +2310,12 @@ static void ppSubstitute(Lexer *l, Map *defs, PPMacro *m, Vec *args,
             continue;
         }
 
-        vecPush(out, ppCopyAt(t, site));
+        Lexeme *c = ppCopyAt(t, site);
+        if (end_line > 0 && t->tk_type == TK_IDENT && t->len == 8 &&
+            !memcmp(t->start, "__LINE__", 8)) {
+            c->line = end_line;
+        }
+        vecPush(out, c);
     }
 
     /* Drop placemarkers that nothing was pasted onto */
@@ -2268,12 +2333,13 @@ static void ppSubstitute(Lexer *l, Map *defs, PPMacro *m, Vec *args,
  * together with whatever follows it. */
 static int ppTryExpand(Lexer *l, Map *defs, PPMacro *m, Lexeme *name) {
     Vec *args = NULL;
+    int end_line = 0;
     if (m->is_func) {
-        args = ppCollectArgs(l, m, name);
+        args = ppCollectArgs(l, m, name, &end_line);
         if (!args) return 0;
     }
     Vec *out = lexemeVecNew();
-    ppSubstitute(l, defs, m, args, name, out);
+    ppSubstitute(l, defs, m, args, name, end_line, out);
 
     vecPush(l->pp_pending, ppMarker(TK_PP_END, m));
     for (s64 i = (s64)out->size - 1; i >= 0; --i) {
@@ -3221,11 +3287,24 @@ static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l);
 
 Lexeme *lexToken(Map *macro_defs, Lexer *l) {
     Lexeme *t = lexTokenInner(macro_defs, l);
+    if (t && l->c_packed_pending) {
+        /* a copy: a macro's lexemes are handed out again */
+        l->c_packed_pending = 0;
+        t = lexemeCopy(t);
+        t->pp_flags |= LEXEME_C_PACKED;
+    }
     if (t) {
         /* Assigned both ways: a macro body's lexemes may be handed out
          * again, from a file of the other kind */
         if (lexInC(l)) t->pp_flags |= LEXEME_FROM_C;
         else t->pp_flags &= ~LEXEME_FROM_C;
+        /* In C, typeof is C23's type specifier; HolyC's names a type
+         * as a string. A copy: a macro's lexemes are handed out again */
+        if (lexInC(l) && t->tk_type == TK_KEYWORD && t->i64 == KW_TYPEOF) {
+            t = lexemeCopy(t);
+            t->i64 = KW_C_TYPEOF;
+            t->pp_flags |= LEXEME_FROM_C;
+        }
     }
     return t;
 }
@@ -3281,12 +3360,17 @@ static Lexeme *lexTokenInner(Map *macro_defs, Lexer *l) {
         if (ctIsDropped(t)) continue;
 
         if (ctIsDroppedCall(t)) {
+            int is_attr = t->len >= 11 && !memcmp(t->start, "__attribute", 11);
             Lexeme *n = lexTokenExpanded(macro_defs, l);
             if (n && tokenPunctIs(n, '(')) {
                 int depth = 1;
                 while (depth > 0 && (n = lexTokenExpanded(macro_defs, l))) {
                     if (tokenPunctIs(n, '(')) depth++;
                     else if (tokenPunctIs(n, ')')) depth--;
+                    else if (is_attr && n->tk_type == TK_IDENT &&
+                             ((n->len == 6 && !memcmp(n->start, "packed", 6)) ||
+                              (n->len == 10 && !memcmp(n->start, "__packed__", 10))))
+                        l->c_packed_pending = 1;
                 }
             } else if (n) {
                 vecPush(l->pp_pending, n);

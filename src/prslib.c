@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <assert.h>
 #include <limits.h>
 #include <stddef.h>
@@ -647,7 +648,15 @@ static AstType *parseEnum(Cctrl *cc) {
                 cctrlRaiseException(cc, "Unexpected end of input in enum");
             }
             if (tokenPunctIs(name, '}')) break;
-            if (name->tk_type != TK_IDENT) {
+            /* An enumerator is a constant from where it is defined on,
+             * so defining the name again - lz4's LZ4_STATIC_ASSERT,
+             * `{ enum { LZ4_static_assert = ... }; }`, used twice - reads
+             * the old value in its place. Its spelling is still the
+             * name; a numeral's never starts with a letter. */
+            int redefined = name->tk_type == TK_I64 && name->len > 0 &&
+                            (isalpha((unsigned char)name->start[0]) ||
+                             name->start[0] == '_');
+            if (name->tk_type != TK_IDENT && !redefined) {
                 cctrlRaiseException(cc, "Expected an enumerator name got `%.*s`",
                         name->len, name->start);
             }
@@ -798,6 +807,24 @@ AstType *parseTypeName(Cctrl *cc) {
     return parseArrayDimensions(cc, type);
 }
 
+/* C's `typeof(type)` or `typeof(expr)`, after the keyword: the type,
+ * as written or of the expression, which is not evaluated */
+static AstType *parseCTypeof(Cctrl *cc) {
+    cctrlTokenExpect(cc, '(');
+    AstType *type;
+    if (parseIsTypeStart(cc, cctrlTokenPeek(cc))) {
+        type = parseFullType(cc);
+    } else {
+        Ast *e = parseExpr(cc, 16);
+        if (!e || !e->type) {
+            cctrlRaiseException(cc, "typeof: cannot tell the type of the operand");
+        }
+        type = e->type;
+    }
+    cctrlTokenExpect(cc, ')');
+    return type;
+}
+
 /* Does not parse pointer types, only the base type */
 AstType *parseBaseDeclSpec(Cctrl *cc) {
     Lexeme *tok = cctrlTokenGet(cc);
@@ -816,6 +843,8 @@ AstType *parseBaseDeclSpec(Cctrl *cc) {
                 return parseEnum(cc);
             case KW_VOLATILE:
                 return parseBaseDeclSpec(cc);
+            case KW_C_TYPEOF:
+                return parseCTypeof(cc);
         }
     }
 
@@ -2241,7 +2270,10 @@ static AstType *parseTernaryType(Cctrl *cc, Ast **then, Ast **els) {
 }
 
 Ast *parseTernary(Cctrl *cc, Ast *cond) {
-    Ast *then = parseExpr(cc, 16);
+    /* Between `?` and `:` C takes a whole expression, commas included:
+     * stb_ds's `hmfree(p)` is `((p) ? (free(...), 0) : 0)` without the
+     * inner parentheses */
+    Ast *then = parseCommaExpr(cc);
     if (!then) {
         cctrlRaiseException(cc, "Expected an expression after `?`");
     }
@@ -2775,9 +2807,16 @@ Ast *parseUnaryExpr(Cctrl *cc) {
         Lexeme *peek = cctrlTokenPeek(cc);
         /* C cast: `(T)expr` - a type name in parentheses, unless the
          * name is also a variable in scope */
+        int stars = 1;
+        while (tokenPunctIs(cctrlTokenPeekBy(cc, stars), '*')) stars++;
+        /* ...or one followed by nothing but `*`s: `(stat *)0` names the
+         * class `stat`, beside the function stat() */
+        int only_stars = stars > 1 &&
+                         tokenPunctIs(cctrlTokenPeekBy(cc, stars), ')');
         if (peek && parseIsTypeStart(cc, peek) &&
-            !(peek->tk_type == TK_IDENT &&
-              cctrlGetVar(cc, peek->start, peek->len)))
+            (only_stars ||
+             !(peek->tk_type == TK_IDENT &&
+               cctrlGetVar(cc, peek->start, peek->len))))
         {
             AstType *type = parseTypeName(cc);
             cctrlTokenExpect(cc,')');
@@ -2839,6 +2878,21 @@ Ast *parseUnaryExpr(Cctrl *cc) {
                     lexemePunctToString(tok->i64));
             }
             peek = cctrlTokenPeek(cc);
+            /* So do `->`, `.` and `[` after a call: `!!f(c)->w` is
+             * `!!(f(c)->w)`. A HolyC call is parsed apart from the
+             * postfix chain, which then has to be taken up here. */
+            /* And after a postfix step: `&p++->val` is `&((p++)->val)`. */
+            if ((operand->kind == AST_FUNCALL ||
+                 operand->kind == AST_FUNPTR_CALL ||
+                 operand->kind == AST_ASM_FUNCALL ||
+                 (operand->kind == AST_UNOP &&
+                  (operand->unop == AST_UN_OP_POST_INC ||
+                   operand->unop == AST_UN_OP_POST_DEC))) &&
+                (tokenPunctIs(peek, TK_ARROW) || tokenPunctIs(peek, '.') ||
+                 tokenPunctIs(peek, '['))) {
+                operand = parsePostFixTail(cc, operand, 1);
+                peek = cctrlTokenPeek(cc);
+            }
             /* Subscript binds tighter than the unary op (C precedence), so
              * `&t[i]` / `*t[i]` is `&(t[i])` / `*(t[i])`. This must apply to
              * a POINTER operand too, not just arrays/class-refs: otherwise

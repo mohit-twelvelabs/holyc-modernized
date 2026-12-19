@@ -380,7 +380,15 @@ s64 evalIntConstExprOrErr(Ast *ast, int *_ok) {
                    : evalIntConstExprOrErr(ast->els, _ok);
         case AST_CAST:
             if (astIsIntType(ast->type)) {
-                return evalIntConstExprOrErr(ast->operand, _ok);
+                /* The cast's own width: `(unsigned char)300` is 44 */
+                s64 v = evalIntConstExprOrErr(ast->operand, _ok);
+                int sg = ast->type->issigned;
+                switch (ast->type->size) {
+                    case 1: return sg ? (s64)(s8)v  : (s64)(u8)v;
+                    case 2: return sg ? (s64)(s16)v : (s64)(u16)v;
+                    case 4: return sg ? (s64)(s32)v : (s64)(u32)v;
+                    default: return v;
+                }
             }
             break;
         case AST_LITERAL: {

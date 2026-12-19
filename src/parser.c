@@ -172,6 +172,23 @@ static Ast *parseFoldInitElement(Ast *init, AstType *dst) {
         lit->type = astTypeCopy(dst);
         return lit;
     }
+    /* `(void *)(FE_TNIL << 2 | 1)` in a static aggregate (fe's nil): an
+     * integer constant made a pointer is that integer. The data emitters
+     * only write literals, symbols and strings; a cast of a number was
+     * written as nothing, a zero. */
+    if (dst->kind == AST_TYPE_POINTER && init->kind == AST_CAST) {
+        Ast *bare = init;
+        while (bare->kind == AST_CAST && bare->operand) bare = bare->operand;
+        if (bare->type && astIsIntType(bare->type)) {
+            int ok = 1;
+            s64 v = evalIntConstExprOrErr(bare, &ok);
+            if (ok) {
+                Ast *lit = astI64Type(v);
+                lit->type = astTypeCopy(dst);
+                return lit;
+            }
+        }
+    }
     if (dst->kind == AST_TYPE_FLOAT) {
         int ok = 1;
         double d = evalFloatExprOrErr(init, &ok);
@@ -263,6 +280,18 @@ Ast *parseDeclArrayInitInt(Cctrl *cc, AstType *type) {
     if (!tokenPunctIs(tok, '{')) {
         cctrlRaiseException(cc,"Expected intializer list starting with '{' got: '%c'",
                 (char)tok->i64);
+    }
+    /* `char s[8] = { "abc" }`, `char k[3][10] = { {"Key"}, ... }`: a
+     * char array's braces may hold its string, which is then the whole
+     * initialiser. Read as a list, the string became one element - a
+     * pointer stored into chars (crypto-algorithms' ARCFOUR test keys) */
+    if (type->kind == AST_TYPE_ARRAY && type->ptr &&
+        type->ptr->kind == AST_TYPE_CHAR &&
+        cctrlTokenPeek(cc) && cctrlTokenPeek(cc)->tk_type == TK_STR) {
+        Ast *str = parseDeclArrayInitInt(cc, type);
+        if (tokenPunctIs(cctrlTokenPeek(cc), ',')) cctrlTokenGet(cc);
+        cctrlTokenExpect(cc, '}');
+        return str;
     }
     return parseInitBody(cc, type, 1, NULL);
 }
@@ -798,6 +827,14 @@ int CalcPadding(int offset, int size) {
     return offset % size == 0 ? 0 : size - offset % size;
 }
 
+/* The class being laid out is C's __attribute__((packed)): no padding */
+static int parse_packed = 0;
+
+/* A flexible array member (`char buf[];`) takes no room */
+static int parseFieldSize(AstType *field) {
+    return field->size < 0 ? 0 : field->size;
+}
+
 Map *parseClassOffsets(Cctrl *cc,
                        int *aligned_size,
                        int *out_align,
@@ -856,7 +893,7 @@ Map *parseClassOffsets(Cctrl *cc,
         ClsField *cls_field = (ClsField *)it->value;
         field = cls_field->type;
         AoStr *field_name = cls_field->field_name;
-        int fa = astTypeAlign(field);
+        int fa = parse_packed ? 1 : astTypeAlign(field);
 
         if (cls_field->bit_width >= 0) {
             int unit_bits = field->size * 8;
@@ -901,7 +938,7 @@ Map *parseClassOffsets(Cctrl *cc,
 
             offset += CalcPadding(offset, fa);
             field->offset = offset;
-            offset += field->size;
+            offset += parseFieldSize(field);
         }
         bitpos = offset * 8;
 
@@ -926,12 +963,17 @@ Map *parseUnionOffsets(Cctrl *cc, int *real_size, int *out_align, List *fields) 
         ClsField *cls_field = (ClsField *)it->value;
         field = cls_field->type;
         AoStr *field_name = cls_field->field_name;
-        int fa = astTypeAlign(field);
+        int fa = parse_packed ? 1 : astTypeAlign(field);
         if (fa > max_align) max_align = fa;
         if (max_size < field->size) {
             max_size = field->size;
         }
-        if (field->clsname == NULL && parseIsClassOrUnion(field->kind)) {
+        /* An anonymous MEMBER - no name - is flattened into the union,
+         * as a class does. A named member of an untagged struct type is
+         * an ordinary member: lua's `union { struct {...} l; struct
+         * {...} c; } u`, lz4's `Inner in` with `typedef struct {...}
+         * Inner`. Flattening those lost `u.c` and `in`. */
+        if (field_name == NULL && parseIsClassOrUnion(field->kind)) {
             if (cc->flags & CCTRL_SAVE_ANONYMOUS) {
                 mapAdd(fields_dict,astAnnonymousLabel(),field);
             }
@@ -965,6 +1007,8 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
     List *fields = NULL;
     Map *fields_dict;
     cc->localenv = cctrlCreateAstMap(cc);
+    /* __attribute__((packed)) before the tag or `{`, or right after `}` */
+    int packed = tok && (tok->pp_flags & LEXEME_C_PACKED) != 0;
 
     if (tok == NULL) {
         cctrlRaiseException(cc,
@@ -1040,7 +1084,13 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
         mapAdd(env, tag->data, prev);
     }
 
+    if (tokenPunctIs(cctrlTokenPeek(cc), '{') &&
+        (cctrlTokenPeek(cc)->pp_flags & LEXEME_C_PACKED)) packed = 1;
     fields = parseClassOrUnionFields(cc,tag,computeSize,&class_size);
+    if (fields) {
+        Lexeme *after = cctrlTokenPeek(cc);
+        if (after && (after->pp_flags & LEXEME_C_PACKED)) packed = 1;
+    }
     if (!fields && !prev) {
         cctrlRaiseException(cc, "Expected `{` to begin the %s definition",
                 is_class ? "class" : "union");
@@ -1075,11 +1125,13 @@ AstType *parseClassOrUnion(Cctrl *cc, Map *env,
         }
     }
     parse_anon_members = NULL;
+    parse_packed = packed;
     if (is_class) {
         fields_dict = parseClassOffsets(cc,&aligned_size,&aligned,fields,base_class,tag,is_intrinsic);
     } else {
         fields_dict = parseUnionOffsets(cc,&aligned_size,&aligned,fields);
     }
+    parse_packed = 0;
     Vec *anon_members = parse_anon_members;
     parse_anon_members = NULL;
     listRelease(fields,NULL);
@@ -2233,7 +2285,30 @@ Ast *parseStatement(Cctrl *cc) {
             }
             case KW_STATIC: {
                 env = cc->localenv;
+                /* The initialiser runs before the function does, so it
+                 * sees no automatic variable; it does see the statics
+                 * declared before it in the function: md4c's
+                 * `static const struct {...} FOLD_MAP_LIST[] =
+                 * { { FOLD_MAP_1, ... } }` */
                 cc->localenv = NULL;
+                {
+                    Map *statics = mapNew(32, &map_ast_type);
+                    if (cc->scope_maps) vecPush(cc->scope_maps, statics);
+                    for (Map *m = env; m; m = m->parent) {
+                        MapIter it;
+                        mapIterInit(m, &it);
+                        while (mapIterNext(&it)) {
+                            Ast *v = it.node->value;
+                            if (v && v->kind == AST_GVAR &&
+                                !mapGetLen(statics, it.node->key,
+                                           it.node->key_len)) {
+                                mapAddLen(statics, it.node->key,
+                                          it.node->key_len, v);
+                            }
+                        }
+                    }
+                    cc->localenv = statics;
+                }
 
                 AstType *type;
                 static Lexeme static_fnptr_name;
@@ -3284,6 +3359,11 @@ static int parseIntInitIsConst(Ast *ast) {
     switch (ast->kind) {
         case AST_LITERAL:
             return astIsIntType(ast->type);
+        /* `(size_t)-1`: an integer cast of a constant is one */
+        case AST_CAST:
+            return astIsIntType(ast->type) && ast->operand &&
+                   ast->operand->type && astIsIntType(ast->operand->type) &&
+                   parseIntInitIsConst(ast->operand);
         case AST_UNOP:
             switch (ast->unop) {
                 case AST_UN_OP_PLUS:
@@ -3339,6 +3419,45 @@ static int parseIntInitIsConst(Ast *ast) {
  * 1.5, and a float does not convert to every integer type by a plain
  * truncation. */
 Ast *parseGlobalConstInit(Ast *init, AstType *dst) {
+    /* `void *(*f)(size_t) = malloc;`: a function's address is a constant
+     * the linker fills in, written as data like one in an aggregate.
+     * As code run from the entry point, it gave a C object (`-c`) a
+     * main of its own (parson). */
+    if (dst->kind == AST_TYPE_POINTER ||
+        (dst->kind == AST_TYPE_FUNC && !dst->c_fn_object)) {
+        Ast *target = astInitAddressTarget(init);
+        if (target && (target->kind == AST_FUNC ||
+                       target->kind == AST_FUN_PROTO ||
+                       target->kind == AST_EXTERN_FUNC)) {
+            return target;
+        }
+        /* So is a global's: `&g`, `&(struct P){...}`, or an array's
+         * name, which decays to its address (`int (*row)[3] = grid;`,
+         * `int *gi = (int []){...};`). The data emitters take the
+         * expression as written, casts and `&` included. */
+        Ast *bare = init;
+        while (bare->kind == AST_CAST && bare->operand) bare = bare->operand;
+        if ((target && target->kind == AST_GVAR) ||
+            (bare->kind == AST_GVAR && bare->type &&
+             bare->type->kind == AST_TYPE_ARRAY)) {
+            return init;
+        }
+        /* `(const u8 *)"expand 32-byte k"` (Monocypher): the string's
+         * address, a cast changing only how it is read */
+        if (bare != init && bare->kind == AST_STRING) {
+            return bare;
+        }
+        /* `(I8 *)0`, `(void *)0x10`: an integer constant made a pointer */
+        if (bare != init && bare->type && astIsIntType(bare->type) &&
+            parseIntInitIsConst(bare)) {
+            int ok = 1;
+            Ast *lit = astI64Type(evalIntConstExprOrErr(bare, &ok));
+            if (ok) {
+                lit->type = astTypeCopy(dst);
+                return lit;
+            }
+        }
+    }
     if (astIsIntType(init->type)) {
         if (!parseIntInitIsConst(init)) return NULL;
         if (astIsFloatType(dst) && astIsU64(init->type)) return NULL;
@@ -3637,6 +3756,12 @@ extern_data: ;
                     }
                     break;
 
+                /* C's `typeof(x) y;` */
+                case KW_C_TYPEOF:
+                    cctrlTokenRewind(cc);
+                    type = parseToplevelType(cc,&base);
+                    break;
+
                 case KW_U0: 
                 case KW_BOOL:
                 case KW_I8:
@@ -3695,9 +3820,15 @@ extern_data: ;
                             tok->len,tok->start);
             }
         } else if (tok->tk_type == TK_IDENT) {
-            /* top level function call */
+            /* top level function call. In C, a type's name before `(`
+             * starts a declarator instead: `size_t (*len)(const char *);` */
             peek = cctrlTokenPeek(cc);
-            if (tokenPunctIs(peek,'(')) {
+            /* So does a class's name before `(*` in HolyC: no type can
+             * be called, `T (*Pick(I64 w))(I64 x)` returns a pointer */
+            if (tokenPunctIs(peek,'(') &&
+                !(((tok->pp_flags & LEXEME_FROM_C) ||
+                   tokenPunctIs(cctrlTokenPeekBy(cc,1),'*')) &&
+                  cctrlGetTypeOfToken(cc,tok))) {
                 cctrlTokenGet(cc);
                 ast = parseFunctionArguments(cc,tok->start,tok->len,')');
                 cctrlTokenExpect(cc,';');
@@ -3878,9 +4009,12 @@ declarator:
         if (tokenPunctIs(tok,'=') && type->kind != AST_TYPE_ARRAY) {
             /* A redeclaration shares the first one's storage and the
              * emitters keep only the first, so its value must stay an
-             * assignment. */
-            int is_redecl = mapGetLen(cc->global_env,name->start,name->len)
-                            != NULL;
+             * assignment. An `extern` one has no storage to keep:
+             * `extern int (*hook)(int);` then `int (*hook)(int) = inc;`
+             * is the definition, and its value can be data. */
+            Ast *prev_decl = mapGetLen(cc->global_env,name->start,name->len);
+            int is_redecl = prev_decl != NULL &&
+                            !(prev_decl->flags & AST_FLAG_EXTERN);
             variable = astGVar(type,name->start,name->len,is_static);
             Ast *ast_decl = astDecl(variable,NULL);
 

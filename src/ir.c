@@ -1257,6 +1257,23 @@ static IrValue *irLowerCast(IrCtx *ctx,
          * taken modulo 2^32, not kept sign-extended to 64 bits */
         int widen_unsigned = to_size > from_size && from_type->issigned &&
                              !to_type->issigned;
+        /* Widening a SIGNED value to 64 bits extends its sign whatever
+         * the destination's signedness: `(size_t)-1` is all ones. Left
+         * narrow, the value reached the store as an unsigned-typed
+         * initialiser and was zero-extended to 0xffffffff, so parson's
+         * `cells[i] == (size_t)-1` never matched and it indexed off the
+         * end of its table. */
+        if (to_size == 8 && from_size < 8 && from_type->issigned) {
+            if (src->kind == IR_VAL_CONST_INT) {
+                return irConstInt(IR_TYPE_I64, (s64)src->as._i64);
+            }
+            if ((src->kind == IR_VAL_TMP || src->kind == IR_VAL_LOCAL ||
+                 src->kind == IR_VAL_PARAM) && src->as.var.size < 8) {
+                IrValue *dst = irTmp(IR_TYPE_I64, 8);
+                irBlockAddInstr(ctx, irInstrNew(IR_SEXT, dst, src, NULL));
+                return dst;
+            }
+        }
         if (to_size < 8 && (narrowing || resign || widen_unsigned)) {
             /* An UNSIGNED destination is masked rather than truncated,
              * and the result keeps the wider type: the IR has no
@@ -3315,7 +3332,11 @@ void irLowerAst(IrCtx *ctx, Ast *ast) {
 
         /* An expression evaluated purely for its side effects, the
          * result discarded. `(void)x;` - the standard way to mark a
-         * parameter deliberately unused - is the common case. */
+         * parameter deliberately unused - is the common case. Baptize
+         * writes that as the bare `fs->ls->L;`, a member read, and
+         * `(void)0` as `0;`. */
+        case AST_LITERAL:
+        case AST_CLASS_REF:
         case AST_CAST: {
             irExpr(ctx, ast);
             break;

@@ -342,7 +342,11 @@ Ast *astBinaryOp(AstBinOp operation, Ast *left, Ast *right, int *_is_err) {
 
     ast->kind = AST_BINOP;
     ast->binop = operation;
-    if (operation != AST_BIN_OP_ASSIGN &&
+    /* `n + p` is `p + n`: the pointer goes on the left for scaling.
+     * Only `+` commutes like that. Swapping `||` / `&&` evaluated
+     * `v->parent` before `v == NULL` in `v == NULL || v->parent`, and
+     * `n < p` would become `p < n`. */
+    if (operation == AST_BIN_OP_ADD &&
             astConvertArray(left->type)->kind != AST_TYPE_POINTER &&
             astConvertArray(right->type)->kind == AST_TYPE_POINTER) {
         ast->left = right;

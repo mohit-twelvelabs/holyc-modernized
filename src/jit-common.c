@@ -921,8 +921,14 @@ int hccJitCompileChunk(HccJit *jit, Ast *extra_fn) {
     }
 
     /* Nothing emitted (e.g. the input only declared a class or a
-     * prototype): success, no mapping needed. */
-    if (jit->enc.len == 0) return 0;
+     * prototype): success, no mapping needed. An object still wants
+     * its data: a C file of nothing but tables (lua's lctype.c) emits
+     * no code at all, yet must define every one of those symbols. */
+    if (jit->enc.len == 0) {
+        if (jit->addr_mode == HCC_ADDR_RELOCATED)
+            hccJitAppendDataSection(jit);
+        return 0;
+    }
 
     /* Dev hex dump of pre-finalize bytes. Triggered by HCC_JIT_DUMP=1. */
     if (getenv("HCC_JIT_DUMP")) {

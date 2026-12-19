@@ -162,6 +162,9 @@
 #define KW_TYPEDEF      95
 #define KW_ENUM         96
 #define KW_STATIC_ASSERT 97
+/* C's typeof (C23; GNU's __typeof and __typeof__): a type specifier
+ * naming the type of an expression or type, unlike HolyC's typeof */
+#define KW_C_TYPEOF     98
 
 /* Compiler Flags*/
 #define CCF_MULTI_CHAR_OP     (1<<0)
@@ -187,6 +190,9 @@
 #define CCF_C_SOURCE          (1<<10)
 /* Lexeme.pp_flags: the token came from a .c or .h file */
 #define LEXEME_FROM_C (1<<4)
+/* C's __attribute__((packed)) came just before this token: it is dropped
+ * with the other attributes, and the class it belongs to reads this */
+#define LEXEME_C_PACKED (1<<5)
 
 #define LEXEME_RAW_PUNCT              (1<<0)
 #define LEXEME_ENCODE_PUNCT           (1<<1)
@@ -287,6 +293,7 @@ typedef struct Lexer {
     /* Beside each pp_log entry: the line it is on, and for an #include
      * the file it opened (AoStr *, empty otherwise) */
     struct Vec *pp_log_lines;
+    int c_packed_pending; /* an __attribute__((packed)) was just dropped */
     struct Vec *pp_log_paths;
 } Lexer;
 
