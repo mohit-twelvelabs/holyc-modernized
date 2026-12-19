@@ -212,10 +212,7 @@ Baptize prints back the program hcc *parsed*, not the text it read. The
 HolyC it writes is exactly what the compiler understood: C's implicit
 conversions become explicit, and `struct`s become `class`es.
 
-<table>
-<tr><th>collatz.c</th><th>collatz.HC (generated)</th></tr>
-<tr>
-<td>
+**In:** `collatz.c`
 
 ```c
 struct stats { unsigned long steps;
@@ -232,8 +229,7 @@ static struct stats collatz(unsigned long n) {
 }
 ```
 
-</td>
-<td>
+**Out:** `hcc -baptize collatz.c -o collatz.HC`
 
 ```hc
 class stats
@@ -257,10 +253,6 @@ static stats collatz(U64 n)
   return s;
 }
 ```
-
-</td>
-</tr>
-</table>
 
 Every conversion is **judged**: the HolyC must print exactly what `cc`'s
 build prints. `ark baptize <pkg> --into` converts a whole C library into a
