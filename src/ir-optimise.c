@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "containers.h"
 #include "ir-eval.h"
@@ -1974,6 +1975,23 @@ static int irInstrWritesDst(IrInstr *I) {
     }
 }
 
+/* How many instructions read tmp `var_id`, by irOpReadsTmp. */
+static int irCountTmpReaders(IrFunction *fn, u32 var_id) {
+    int n = 0;
+    listForEach(fn->blocks) {
+        IrBlock *bb = (IrBlock *)it->value;
+        listForEach(bb->instructions) {
+            if (irOpReadsTmp((IrInstr *)it->value, var_id)) n++;
+        }
+    }
+    return n;
+}
+
+/* Two spellings of one register: `x19` and `X19`. */
+static int irRegNamesEq(AoStr *a, AoStr *b) {
+    return a && b && a->len == b->len && !strncasecmp(a->data, b->data, a->len);
+}
+
 /* A widening read of a PROMOTED narrow local is a no-op.
  *
  * `irPromoteNarrowInt` widens every narrow read at lowering, because a
@@ -2056,7 +2074,15 @@ int irElideCanonicalWiden(IrFunction *fn) {
                     if (seen_call) read_after_call = 1;
                     reads++;
                 }
-                if (irInstrWritesDst(J) && irVarId(J->dst) == src_id) {
+                /* A write to the HOME, not just to this local: once
+                 * registers are shared between locals whose lives do
+                 * not overlap, the next owner can write it while the
+                 * tmp is still being read. */
+                if (irInstrWritesDst(J) &&
+                    (irVarId(J->dst) == src_id ||
+                     (J->dst->pinned_reg &&
+                      irRegNamesEq(J->dst->pinned_reg, src->pinned_reg))))
+                {
                     written = 1;
                 }
             }
@@ -2064,7 +2090,12 @@ int irElideCanonicalWiden(IrFunction *fn) {
             /* Every use in the whole function must be one of the reads
              * counted above - anything else is in another block, or
              * after the local was rewritten. */
-            if (irReplaceTmpUses(fn, dst, NULL) != reads) continue;
+            /* Counted the same way as `reads`: by irOpReadsTmp, which
+             * sees an `idx` operand. irReplaceTmpUses does not, and
+             * after addressing fusion an index is where these tmps
+             * mostly are - `a[i]` with `int i` never matched, and kept
+             * its `sxtw` (sift: seven of them). */
+            if (irCountTmpReaders(fn, dst_id) != reads) continue;
 
             /* The home may be an ABI ARGUMENT register - the promoter
              * hands those out now - and `dst` may be handed to a call
