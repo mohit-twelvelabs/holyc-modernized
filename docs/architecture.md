@@ -7,7 +7,7 @@ assembly text (`-S`), or executable memory for the JIT and the REPL. The
 system C compiler is used only to link.
 
 ```mermaid
-flowchart LR
+flowchart TD
     SRC["HolyC .HC / .HH<br/>C .c / .h"] --> LEX["lexer.c<br/>tokens + preprocessor"]
     LEX --> PARSE["parser.c · prslib.c<br/>AST, types, C rules per file"]
     PARSE --> IR["ir.c<br/>SSA IR"]

@@ -191,7 +191,7 @@ or C, lowers it to an SSA IR, allocates registers, selects machine code,
 and **encodes the bytes itself**. Your C compiler is used only to link.
 
 ```mermaid
-flowchart LR
+flowchart TD
     SRC["📄 HolyC / C source"] --> FE["Lexer + preprocessor<br/>Parser → AST<br/><i>C rules per file</i>"]
     FE --> IR["SSA IR"]
     IR --> OPT["Optimiser<br/>fold · DCE · inline<br/>switch trees"]
