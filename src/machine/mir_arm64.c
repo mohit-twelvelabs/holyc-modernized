@@ -28,7 +28,11 @@
  *   - a load of the exact slot the previous instruction stored, into
  *     the register it was stored from, re-reads what is already
  *     there. Only the full-width forms: a w-form load also zeroes the
- *     upper half, which the stored register may not have had. */
+ *     upper half, which the stored register may not have had;
+ *   - `ldr wA, [m]; sxtw xA, wA` is `ldrsw xA, [m]`, one instruction;
+ *   - `ldrb wA, [m]; uxtb wA, wA` (and ldrh/uxth): the load already
+ *     zeroed every bit above the byte, so the extension changes
+ *     nothing. */
 
 static int mir_local_label_num(const AsmLine *ln) {
     if (ln->kind != AINS_LABEL_LOCAL || ln->label_name) return -1;
@@ -185,6 +189,44 @@ static int mir_store_load_pair(const AsmLine *st, const AsmLine *ld) {
            mir_simple_mem_eq(&st->operands[1], &ld->operands[1]);
 }
 
+/* `ldr wA, [m]` then `sxtw xA, wA`: the pair `ldrsw xA, [m]` does in
+ * one. Plain addressing only - no writeback and no literal label -
+ * which `ldrsw` takes in every form `ldr w` does. */
+static int mir_is_ldr_sxtw(const AsmLine *ld, const AsmLine *ext) {
+    if (ld->kind != AINS_INSTR || ext->kind != AINS_INSTR) return 0;
+    if (ld->mnemonic_id != A64MN_LDR || ext->mnemonic_id != A64MN_SXTW)
+        return 0;
+    if (ld->n_operands != 2 || ext->n_operands != 2) return 0;
+    const AsmOperand *r = &ld->operands[0], *m = &ld->operands[1];
+    if (!mir_is_reg(r, AR_A64_W) || m->kind != AOP_MEM || !m->has_base ||
+        m->writeback || m->post_index || m->label_name)
+    {
+        return 0;
+    }
+    if (m->has_index && (m->index.cls != AR_A64_X || m->disp != 0 ||
+                         (m->extend_lsl != 0 && m->extend_lsl != 2)))
+    {
+        return 0;
+    }
+    return mir_is_reg(&ext->operands[0], AR_A64_X) &&
+           ext->operands[0].reg.num == r->reg.num &&
+           mir_same_reg(&ext->operands[1], r);
+}
+
+/* `ldrb wA, [m]` then `uxtb wA, wA` (or the halfword pair): the
+ * extension is of bits the load already zeroed. */
+static int mir_is_ldr_zext(const AsmLine *ld, const AsmLine *ext) {
+    if (ld->kind != AINS_INSTR || ext->kind != AINS_INSTR) return 0;
+    int want = ld->mnemonic_id == A64MN_LDRB ? A64MN_UXTB
+             : ld->mnemonic_id == A64MN_LDRH ? A64MN_UXTH : 0;
+    if (!want || ext->mnemonic_id != want) return 0;
+    if (ld->n_operands != 2 || ext->n_operands != 2) return 0;
+    const AsmOperand *r = &ld->operands[0];
+    return mir_is_reg(r, AR_A64_W) &&
+           mir_same_reg(&ext->operands[0], r) &&
+           mir_same_reg(&ext->operands[1], r);
+}
+
 int mir_fn_peephole_arm64(MirFn *fn, int from) {
     AsmBlock *b = fn->block;
     int removed = 0;
@@ -222,6 +264,20 @@ int mir_fn_peephole_arm64(MirFn *fn, int from) {
                     continue;
                 }
                 if (mir_is_idempotent_op(ln) && mir_line_eq(ln, nx)) {
+                    mir_block_delete_line(b, i + 1);
+                    removed++; changed = 1;
+                    continue;
+                }
+                if (mir_is_ldr_sxtw(ln, nx)) {
+                    ln->mnemonic_id = A64MN_LDRSW;
+                    xfree(ln->mnemonic);
+                    ln->mnemonic = xstrdup("ldrsw");
+                    ln->operands[0].reg.cls = AR_A64_X;
+                    mir_block_delete_line(b, i + 1);
+                    removed++; changed = 1;
+                    continue;
+                }
+                if (mir_is_ldr_zext(ln, nx)) {
                     mir_block_delete_line(b, i + 1);
                     removed++; changed = 1;
                     continue;

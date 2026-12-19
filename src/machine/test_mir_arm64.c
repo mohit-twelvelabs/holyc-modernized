@@ -507,6 +507,36 @@ mir_peephole_test(TestCtx *T)
 }
 
 
+/* Loads whose extension the load itself can do or already did */
+static int
+mir_peephole_load_ext_test(TestCtx *T)
+{
+    MirFn *fn = mir_fn_new(NULL, TASM_ARCH_ARM64);
+    mir2(fn, A64MN_LDR, mir_w(5), mir_mem_idx(mir_x(14), mir_x(11), 2));
+    mir2(fn, A64MN_SXTW, mir_x(5), mir_w(5));           /* -> ldrsw */
+    mir2(fn, A64MN_LDR, mir_w(6), mir_mem(mir_x(1), 8));
+    mir2(fn, A64MN_SXTW, mir_x(6), mir_w(6));           /* -> ldrsw */
+    mir2(fn, A64MN_LDR, mir_w(7), mir_mem(mir_x(1), 8));
+    mir2(fn, A64MN_SXTW, mir_x(8), mir_w(7));           /* NOT: other reg */
+    mir2(fn, A64MN_LDRB, mir_w(2), mir_mem(mir_x(1), 3));
+    mir2(fn, A64MN_UXTB, mir_w(2), mir_w(2));           /* already zero */
+    mir2(fn, A64MN_LDRH, mir_w(3), mir_mem(mir_x(1), 4));
+    mir2(fn, A64MN_UXTB, mir_w(3), mir_w(3));           /* NOT: narrower */
+    mir2(fn, A64MN_LDRH, mir_w(4), mir_mem(mir_x(1), 6));
+    mir2(fn, A64MN_UXTH, mir_w(4), mir_w(4));           /* already zero */
+    mir0(fn, A64MN_RET);
+    mir_fn_peephole_arm64(fn, 0);
+    return mir_roundtrip(T, fn, "ldrsw x5, [x14, x11, lsl #2]\n"
+                                "ldrsw x6, [x1, #8]\n"
+                                "ldr w7, [x1, #8]\n"
+                                "sxtw x8, w7\n"
+                                "ldrb w2, [x1, #3]\n"
+                                "ldrh w3, [x1, #4]\n"
+                                "uxtb w3, w3\n"
+                                "ldrh w4, [x1, #6]\n"
+                                "ret\n");
+}
+
 static int
 mir_fp_unscaled_test(TestCtx *T)
 {
@@ -558,6 +588,7 @@ main(void)
         PrepTest(mir_cmp_shifted_test),
         PrepTest(mir_q_reg_test),
         PrepTest(mir_peephole_test),
+        PrepTest(mir_peephole_load_ext_test),
         PrepTest(mir_fp_unscaled_test),
     };
 
