@@ -657,6 +657,47 @@ static AstType *parseTagType(Cctrl *cc, Lexeme *kw) {
  * here so a later `enum Tag` gets the same type. */
 static Set *parse_unsigned_enums = NULL;
 
+/* An enumerator is a macro, and the parser reads ahead: tokens already
+ * in the lookahead buffer were expanded with the name's old value. Give
+ * them the value just defined, as if they were read after it. */
+static void parseEnumRefreshLookahead(Cctrl *cc, char *name, int len,
+                                      Lexeme *def) {
+    TokenRingBuffer *rb = cc->token_buffer;
+    for (s64 i = 0; rb && i < rb->size; ++i) {
+        s64 idx = tokenRingBufferGetIdx(rb->tail + i, rb->capacity);
+        Lexeme *t = rb->entries[idx];
+        if (!t || t == def || t->tk_type != TK_I64 || t->len != len ||
+            memcmp(t->start, name, len)) continue;
+        if (def && t->i64 == def->i64) continue;
+        Lexeme *fresh = lexemeCopy(t);
+        if (def) {
+            fresh->i64 = def->i64;
+        } else {
+            /* the name means nothing any more: an identifier again */
+            fresh->tk_type = TK_IDENT;
+            fresh->i64 = 0;
+        }
+        rb->entries[idx] = fresh;
+    }
+}
+
+typedef struct ParseEnumShadow {
+    char *name;
+    Lexeme *old; /* NULL: the name was not a macro */
+} ParseEnumShadow;
+
+void parseEnumScopeRestore(Cctrl *cc, u64 mark) {
+    while (cc->enum_shadow && cc->enum_shadow->size > mark) {
+        ParseEnumShadow *sh = (ParseEnumShadow *)
+            cc->enum_shadow->entries[--cc->enum_shadow->size];
+        int len = (int)strlen(sh->name);
+        mapRemove(cc->macro_defs, sh->name);
+        if (sh->old) mapAdd(cc->macro_defs, sh->name, sh->old);
+        parseEnumRefreshLookahead(cc, sh->name, len, sh->old);
+        free(sh);
+    }
+}
+
 static AstType *parseEnum(Cctrl *cc) {
     Lexeme *peek = cctrlTokenPeek(cc);
     char *tag = NULL;
@@ -722,8 +763,17 @@ static AstType *parseEnum(Cctrl *cc) {
             le->i64 = value;
             le->line = line;
             le->pp_flags = 0;
+            if (cc->localenv) {
+                /* in a block: the name's outer meaning comes back at `}` */
+                if (!cc->enum_shadow) cc->enum_shadow = vecNew(&vec_ast_type);
+                ParseEnumShadow *sh = (ParseEnumShadow *)malloc(sizeof(*sh));
+                sh->name = strdup(ident);
+                sh->old = (Lexeme *)mapGet(cc->macro_defs, ident);
+                vecPush(cc->enum_shadow, sh);
+            }
             mapRemove(cc->macro_defs, ident);
             mapAdd(cc->macro_defs, ident, le);
+            parseEnumRefreshLookahead(cc, ident, ident_len, le);
             value++;
             if (tokenPunctIs(next, '}')) break;
             if (!tokenPunctIs(next, ',')) {
@@ -1845,6 +1895,10 @@ static int parseGetPriority(Cctrl *cc, Lexeme *tok) {
     case TK_PRE_MINUS_MINUS:
         return 3;
 
+    case '`':
+        /* TempleOS's power operator binds tighter than `*` */
+        return (cc->flags & CCTRL_C_SOURCE) ? -1 : 3;
+
     case '*': case '/': case '%':
         return 4;
 
@@ -2583,6 +2637,30 @@ Ast *parseExpr(Cctrl *cc, int prec) {
 
         if (tokenPunctIs(tok, '?')) {
             LHS = parseTernary(cc, LHS);
+            continue;
+        }
+
+        if (tokenPunctIs(tok, '`')) {
+            /* `a ` b`, left to right: a call to the run time */
+            RHS = parseExpr(cc, prec2);
+            if (!RHS) {
+                cctrlRaiseException(cc, "Expected an exponent after '`'");
+            }
+            Vec *argv = astVecNew();
+            if (astIsIntType(LHS->type) && astIsIntType(RHS->type)) {
+                vecPush(argv, astCast(LHS, ast_int_type));
+                vecPush(argv, astCast(RHS, ast_int_type));
+                LHS = astFunctionCall(astTypeCopy(ast_int_type),
+                                      "HCC_PowI64", 10, argv);
+            } else if ((astIsIntType(LHS->type) || astIsFloatType(LHS->type)) &&
+                       (astIsIntType(RHS->type) || astIsFloatType(RHS->type))) {
+                vecPush(argv, astCast(LHS, ast_float_type));
+                vecPush(argv, astCast(RHS, ast_float_type));
+                LHS = astFunctionCall(astTypeCopy(ast_float_type),
+                                      "HCC_PowF64", 10, argv);
+            } else {
+                cctrlRaiseException(cc, "'`' needs numbers on both sides");
+            }
             continue;
         }
 

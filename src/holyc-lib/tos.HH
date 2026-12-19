@@ -576,6 +576,8 @@ public U64 Abs(I64 num);
 public U64 Gcd(I64 a, I64 b);
 #endif
 public F64 Pow(F64 a, I64 b);
+public I64 HCC_PowI64(I64 base, I64 exponent);
+public F64 HCC_PowF64(F64 base, F64 exponent);
 public U64 ModU64(U64 *k, U64 m);
 
 public extern "c" U0 *memchr(U0 *__s, I32 __c, U64 __n);

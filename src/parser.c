@@ -58,6 +58,14 @@ void parseRegModifier(Cctrl *cc, int *kind_out, AoStr **reg_out) {
     Lexeme *peek = cctrlTokenPeek(cc);
     if (!peek || peek->tk_type != TK_KEYWORD) return;
     if (peek->i64 == KW_REG) {
+        /* `I64 reg i` lets the compiler pick the register, which it
+         * does for any local it can: the name after `reg` is a register
+         * only when a variable name follows it, `I64 reg R15 i` */
+        Lexeme *after = cctrlTokenPeekAhead(cc, 2);
+        if (!after || after->tk_type != TK_IDENT) {
+            cctrlTokenGet(cc);  /* consume `reg` */
+            return;
+        }
         cctrlTokenGet(cc);  /* consume `reg` */
         Lexeme *reg_tok = cctrlTokenGet(cc);
         if (!reg_tok || reg_tok->tk_type != TK_IDENT) {
@@ -2666,6 +2674,7 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
     cc->localenv = block_scope;
     tok = NULL;
     int tag_depth = cc->tag_depth++;
+    u64 enum_mark = cc->enum_shadow ? cc->enum_shadow->size : 0;
 
     /* Per-statement recovery point hoisted to the function frame
      * so the jmp_buf has a stable address across iterations. A
@@ -2845,6 +2854,7 @@ void parseCompoundStatementInternal(Cctrl *cc, Ast *body) {
     cc->localenv = cc->localenv->parent;
     parseRestoreTags(cc, tag_depth);
     cc->tag_depth = tag_depth;
+    parseEnumScopeRestore(cc, enum_mark);
     cctrlTokenExpect(cc,'}');
     cctrlTokenPeek(cc);
 }

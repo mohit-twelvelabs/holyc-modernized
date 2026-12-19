@@ -68,6 +68,7 @@ typedef struct TokenRingBuffer {
 } TokenRingBuffer;
 
 TokenRingBuffer *tokenRingBufferNew(void);
+s64 tokenRingBufferGetIdx(s64 idx, u64 capacity);
 
 void tokenBufferPrint(TokenRingBuffer *ring_buffer);
 int tokenRingBufferEmpty(TokenRingBuffer *ring_buffer);
@@ -279,6 +280,9 @@ typedef struct Cctrl {
     /* Block-scoped struct/union tags: how deep in `{` blocks the parser
      * is, and the outer definitions an inner `struct T {...}` hid */
     int tag_depth;
+    /* Enumerators defined in a block, with what each name meant before
+     * (ParseEnumShadow *), so the block's end can put that back */
+    Vec *enum_shadow;
     List *tag_shadows;
 } Cctrl;
 

@@ -1652,6 +1652,7 @@ static int lexCore(Lexer *l, Lexeme *le) {
             }
             case '?':
             case '~':
+            case '`': /* TempleOS's power operator */
             case '(':
             case ')':
             case ',':

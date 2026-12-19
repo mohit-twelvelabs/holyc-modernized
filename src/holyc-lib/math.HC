@@ -121,6 +121,29 @@ public U64 Gcd(I64 a, I64 b)
 }
 #endif
 
+/* TempleOS's power operator, `a ` b`: on two integers an integer,
+ * otherwise an F64 */
+public I64 HCC_PowI64(I64 base, I64 exponent)
+{
+  I64 result = 1;
+  if (exponent < 0) {
+    if (base == 1) return 1;
+    if (base == -1) return (exponent & 1) * -2 + 1;
+    return 0;
+  }
+  while (exponent) {
+    if (exponent & 1) result *= base;
+    base *= base;
+    exponent >>= 1;
+  }
+  return result;
+}
+
+public F64 HCC_PowF64(F64 base, F64 exponent)
+{
+  return pow(base, exponent);
+}
+
 F64 Pow(F64 a, I64 b)
 {
   if (b == 0) return 1.0;

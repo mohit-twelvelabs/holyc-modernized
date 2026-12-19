@@ -24,6 +24,9 @@ AstType *parseArrayDimensions(Cctrl *cc, AstType *base_type);
 AstType *parsePointerType(Cctrl *cc, AstType *type);
 AstType *parseBaseDeclSpec(Cctrl *cc);
 AstType *parseDeclSpec(Cctrl *cc);
+/* Undo the enumerators defined since `mark` (a size of cc->enum_shadow):
+ * at the end of the block that defined them */
+void parseEnumScopeRestore(Cctrl *cc, u64 mark);
 AstType *parseFullType(Cctrl *cc);
 Ast *parseFunctionPointer(Cctrl *cc, AstType *rettype);
 AstType *parseFunctionPointerType(Cctrl *cc,
