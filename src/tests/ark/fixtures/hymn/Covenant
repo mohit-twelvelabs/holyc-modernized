@@ -1,4 +1,0 @@
-# HolyC using a C library
-name  = hymn
-holyc = Main.HC
-uses  = ../psalter

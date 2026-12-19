@@ -1,3 +1,0 @@
-name   = no-pin
-source = https://example.invalid/x.git
-c = x.c

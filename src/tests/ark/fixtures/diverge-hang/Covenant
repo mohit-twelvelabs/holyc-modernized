@@ -1,3 +1,0 @@
-name    = diverge-hang
-test    = d.c
-timeout = 2

@@ -15,7 +15,7 @@ cp -R "$ROOT"/src/holyc-lib/c/. "$PREFIX/include/hcc-c/"
     >/dev/null 2>&1 || { echo "error: failed to build libtos" >&2; exit 1; }
 ARK="$ROOT/build/test-bin/ark"
 (cd "$ROOT/build/test-bin" &&
- "$HCC" --install-dir="$PREFIX" "$ROOT/src/ark/ark.HC" -o "$ARK") ||
+ "$HCC" --install-dir="$PREFIX" "$ROOT/src/ark/Shell.HC" -o "$ARK") ||
     { echo "error: failed to build ark" >&2; exit 1; }
 export ARK_HCC="$HCC --install-dir=$PREFIX"
 export ARK_CC="$CC"
@@ -23,5 +23,5 @@ export ARK_HOME="$ROOT/build/ark-home"
 export ARK_REGISTRY="$ROOT/covenants"
 # Every Covenant in the registry, by name
 ark_covenants() {
-    for c in "$ARK_REGISTRY"/*/Covenant; do basename "$(dirname "$c")"; done
+    for c in "$ARK_REGISTRY"/*/Covenant.HC; do basename "$(dirname "$c")"; done
 }

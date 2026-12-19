@@ -775,6 +775,29 @@ AoStr *cctrlSeverityMessage(int severity) {
     return buf;
 }
 
+/* The file a diagnostic is in: the peeked token's own, when the lexer
+ * has already moved past it into another file (an error on the last
+ * line of an #include'd file is reported after the lexer, reading
+ * ahead, has gone back to the includer). NULL: the lexer's file. */
+static AoStr *diag_file = NULL;
+
+/* Line `lineno` of `path`, read from disk; "" when it cannot be */
+static char *cctrlLineFromDisk(char *path, s64 lineno) {
+    FILE *fp = fopen(path, "r");
+    AoStr *buf = aoStrAlloc(256);
+    if (!fp) return aoStrMove(buf);
+    int ch;
+    s64 line = 1;
+    while (line < lineno && (ch = fgetc(fp)) != EOF) {
+        if (ch == '\n') line++;
+    }
+    if (line == lineno) {
+        while ((ch = fgetc(fp)) != EOF && ch != '\n') aoStrPutChar(buf, ch);
+    }
+    fclose(fp);
+    return aoStrMove(buf);
+}
+
 void cctrlFileAndLine(Cctrl *cc, AoStr *buf, s64 lineno, s64 char_pos, char *msg, int severity) {
     AoStr *severity_msg = cctrlSeverityMessage(severity);
 
@@ -785,7 +808,7 @@ void cctrlFileAndLine(Cctrl *cc, AoStr *buf, s64 lineno, s64 char_pos, char *msg
 
     if (cc->lexer_) {
         LexFile *file = cc->lexer_->cur_file;
-        char *file_name = file->filename->data;
+        char *file_name = diag_file ? diag_file->data : file->filename->data;
         aoStrPutChar(buf, ' ');
         aoStrCatColoured(buf, ESC_CYAN, "-->");
         aoStrCatPrintf(buf, " %s:%ld", file_name, (long)lineno);
@@ -923,7 +946,15 @@ AoStr *cctrlCreateErrorLine(Cctrl *cc, s64 lineno, char *msg,
     s64 line = peek ? peek->line : lineno;
     s64 col  = peek ? peek->col  : 0;
     s64 len  = peek ? peek->len  : 0;
-    return cctrlCreateErrorLineAt(cc, line, col, len, msg, severity, suggestion);
+    AoStr *own = peek ? cctrlLookUpFile(cc, peek->file_id) : NULL;
+    if (own && cc->lexer_ && cc->lexer_->cur_file &&
+        !aoStrEq(own, cc->lexer_->cur_file->filename)) {
+        diag_file = own;
+    }
+    AoStr *out = cctrlCreateErrorLineAt(cc, line, col, len, msg, severity,
+                                        suggestion);
+    diag_file = NULL;
+    return out;
 }
 
 /* Render a diagnostic at an *explicit* source position. Unlike
@@ -949,7 +980,9 @@ AoStr *cctrlCreateErrorLineAt(Cctrl *cc, s64 lineno, s64 col, s64 len,
     s64 tok_len  = len > 0 ? len : 1;
     cctrlFileAndLine(cc, buf, lineno, char_pos, msg, severity);
 
-    const char *line_buffer = lexerReportLine(cc->lexer_, lineno);
+    const char *line_buffer = diag_file
+            ? cctrlLineFromDisk(diag_file->data, lineno)
+            : lexerReportLine(cc->lexer_, lineno);
     s64 unused_off = -1, unused_len = -1;
     cctrlCreateColoredLine(cc, buf, lineno, 0, NULL, -1,
                            &unused_off, &unused_len, line_buffer);

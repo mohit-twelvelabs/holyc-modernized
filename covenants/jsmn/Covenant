@@ -1,7 +1,0 @@
-# jsmn: a minimalistic JSON tokenizer (header-only)
-name    = jsmn
-version = 1.1.0
-about   = JSON tokenizer, header-only
-source  = https://github.com/zserge/jsmn.git
-pin     = 25647e692c7906b96ffd2b05ca54c097948e879c
-test    = test/tests.c

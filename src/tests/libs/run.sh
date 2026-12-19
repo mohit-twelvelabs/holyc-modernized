@@ -3,7 +3,7 @@
 # C compiler and by hcc (-jit, AOT, -O). Every hcc build must print what
 # the C build prints and exit the same way.
 #
-# The recipes are Ark Covenants (covenants/<name>/Covenant: source,
+# The recipes are Ark Covenants (covenants/<name>/Covenant.HC: source,
 # pinned commit, files); `ark judge` fetches each once into
 # build/ark-home and runs the comparison.
 #

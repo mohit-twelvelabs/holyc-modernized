@@ -35,7 +35,7 @@ check() { # name, want exit, want output (grep -E per line), command...
 }
 
 cd "$TMP"
-check "new" 0 "created genesis/Covenant" "$ARK" new genesis
+check "new" 0 "created genesis/Covenant.HC" "$ARK" new genesis
 check "new twice" 2 "genesis already exists" "$ARK" new genesis
 check "run" 0 "the Word was genesis" "$ARK" run genesis
 check "build" 0 "built .*/genesis/build/genesis" "$ARK" build genesis
@@ -69,8 +69,9 @@ check "statics, baptize --judge" 0 "^ok   brothers baptized" \
 
 # installed as <prefix>/bin/ark and run by bare name from $PATH, ark
 # finds its hcc beside it and its registry in <prefix>/share/ark
-mkdir -p "$TMP/pfx/bin" "$TMP/pfx/share/ark/covenants"
+mkdir -p "$TMP/pfx/bin" "$TMP/pfx/share/ark/covenants" "$TMP/pfx/include/ark"
 cp "$ARK" "$TMP/pfx/bin/ark"
+cp "$ROOT/src/ark/Covenant.HH" "$TMP/pfx/include/ark/"
 printf '#!/bin/sh\nexec %s "$@"\n' "$ARK_HCC" > "$TMP/pfx/bin/hcc"
 chmod +x "$TMP/pfx/bin/hcc"
 cp -R "$FIX/brothers" "$TMP/pfx/share/ark/covenants/brothers"
@@ -78,6 +79,15 @@ check "bare name, registry" 0 "^name     brothers" \
     env -u ARK_REGISTRY -u ARK_HCC PATH="$TMP/pfx/bin:$PATH" ark info brothers
 check "bare name, judge" 0 "^ok   brothers" \
     env -u ARK_REGISTRY -u ARK_HCC PATH="$TMP/pfx/bin:$PATH" ark judge brothers
+
+# From HolyC, in the REPL: an error is thrown back to the caller, which
+# goes on; the next call works
+printf '#include "%s"\n"first %%d\\n", ArkInfo("nowhere");\n"second %%d\\n", ArkInfo("%s");\n' \
+    "$ROOT/src/ark/Ark.HC" "$FIX/psalter" > "$TMP/repl.in"
+check "REPL: caught, then works" 0 "no Covenant.HC for 'nowhere'
+^first 2$
+^name     psalter
+^second 0$" sh -c "HOME='$TMP' $ARK_HCC -repl < '$TMP/repl.in'"
 
 # judge must fail when hcc and cc disagree, in every mode
 check "judge: output" 1 "FAIL diverge-output \[aot\]
@@ -92,10 +102,12 @@ check "judge: one of several" 1 "^ok   psalter
 judge: 1 passed, 1 failed" "$ARK" judge "$FIX/psalter" "$FIX/diverge-exit"
 
 # Covenants that are wrong are refused, with where and why
-check "unknown key" 2 "Covenant:2: unknown key 'tset'" "$ARK" info "$FIX/bad-key"
-check "source without pin" 2 "a source needs a pin" "$ARK" info "$FIX/no-pin"
+check "unknown key" 2 "bad-key/Covenant.HC:2:1
+Tset\\(\"d.c\"\\);
+the Covenant did not run" "$ARK" info "$FIX/bad-key"
+check "source without pin" 2 "a Source needs a pin" "$ARK" info "$FIX/no-pin"
 check "uses cycle" 2 "uses cycle-., which uses it back" "$ARK" build "$FIX/cycle-a"
-check "no such package" 2 "no Covenant for 'nowhere'" "$ARK" info nowhere
+check "no such package" 2 "no Covenant.HC for 'nowhere'" "$ARK" info nowhere
 check "registry name" 0 "^name     cjson" "$ARK" info cjson
 
 echo "ark: $pass passed, $fail failed"

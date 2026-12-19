@@ -185,11 +185,18 @@ else()
   install(CODE "execute_process(COMMAND \"${HCC_PATH}\" -fPIC -lib tos ${CMAKE_SOURCE_DIR}/holyc-lib/all.HC WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/libtos-install)")
 endif()
 
-# Ark, the package tool (ark/ark.HC), is HolyC: built by the hcc and
-# against the libtos just installed. Its registry of Covenants goes to
-# <prefix>/share/ark/covenants, where it looks for named packages.
+# Ark, the package manager, is HolyC. Its library (Ark.HC, which
+# `#include <ark/Ark.HC>` reaches from the REPL), Covenant.HH (what a
+# Covenant.HC may call) and its shell command (Shell.HC) go to
+# <prefix>/include/ark; the ark command is built from there, by the hcc
+# and against the libtos just installed, so it finds them where they
+# stay. Its registry of Covenants goes to <prefix>/share/ark/covenants.
+install(FILES ${CMAKE_SOURCE_DIR}/ark/Ark.HC ${CMAKE_SOURCE_DIR}/ark/Covenant.HH
+              ${CMAKE_SOURCE_DIR}/ark/Shell.HC
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/include/ark)
 install(CODE "
-  execute_process(COMMAND \"${HCC_PATH}\" ${CMAKE_SOURCE_DIR}/ark/ark.HC
+  execute_process(COMMAND \"${HCC_PATH}\"
+                          \"${CMAKE_INSTALL_PREFIX}/include/ark/Shell.HC\"
                           -o \"${CMAKE_INSTALL_PREFIX}/bin/ark\"
                   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/libtos-install
                   RESULT_VARIABLE ark_rc)
