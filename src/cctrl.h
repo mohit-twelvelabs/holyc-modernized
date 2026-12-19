@@ -271,9 +271,10 @@ typedef struct Cctrl {
 
 /* Does `...` in this compilation mean C's variadic ABI (arguments passed
  * the platform way, read through <stdarg.h>) rather than HolyC's
- * argc/argv? Only for C sources, and only where <stdarg.h> can walk the
- * arguments as a plain pointer: Apple AArch64 passes them all on the
- * stack in 8 byte slots. */
+ * argc/argv? For every C source, on every target: <stdarg.h> walks the
+ * platform's own va_list (Apple AArch64's stack pointer, the AAPCS64
+ * record on Linux AArch64, SysV's on x86_64), which the backends build
+ * at the top of any function that calls va_start. */
 int cctrlCVariadicABI(Cctrl *cc);
 
 /* Instantiate a new compiler control struct */

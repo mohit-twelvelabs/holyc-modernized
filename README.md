@@ -365,9 +365,9 @@ a production toolchain.
   been measured on AArch64 only. x86_64 is supported, but it does not
   promote locals to registers, and this fork's changes are not yet
   tested there.
-- **Linux:** C variadics written in HolyC (`extern "c" ...`) are implemented
-  for arm64 macOS only, so CI's Linux legs fail that one unit test
-  (`88_c_varargs.HC`). Everything else in the unit suites passes there.
+- **Linux** passes CI (machine, unit ×4 and LSP suites) on x86_64 and
+  AArch64. The C differential tests are developed on macOS; on Linux
+  40 to 43 of the 48 pass.
 - **Known C gaps:** C11 atomics, variable-length arrays, `_Generic`, wide
   characters, Duff's device. 8 of 220 c-testsuite programs fail.
 - **Baptize** refuses packed structs, and keeps C headers as C.

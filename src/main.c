@@ -504,9 +504,9 @@ int main(int argc, char **argv) {
     cctrlAddIntDefine(cc, "__BYTE_ORDER__", 1234);
     if (cc->target == TARGET_AARCH64_APPLE_DARWIN) {
         cctrlAddIntDefine(cc, "__arm64__", 1);
-        /* <stdarg.h>: `...` is C's, walked from va_region */
-        cctrlAddIntDefine(cc, "__HCC_C_VARARGS__", 1);
     }
+    /* <stdarg.h>: `...` is C's on every target, walked from va_region */
+    cctrlAddIntDefine(cc, "__HCC_C_VARARGS__", 1);
 
     irInlineSetEnabled(!args.no_inline && (cc->flags & CCTRL_OPTIMISE));
     irRegPromoteSetEnabled(!args.no_reg_promote);

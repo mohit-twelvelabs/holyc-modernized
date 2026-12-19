@@ -251,8 +251,9 @@ with a raw string. See `./src/repl.c` for some built in functions.
   `argc`/`argv` one: the extra arguments are passed the platform C way and
   `<stdarg.h>` walks them. It works for definitions, prototypes and function
   pointer types, so `I32 (*pf)(U8 *fmt, extern "c" ...) = &printf;` calls
-  `printf` correctly. This is implemented for arm64 macOS, where the two
-  conventions differ; on other targets it currently means HolyC's `...`.
+  `printf` correctly, on every target: `<stdarg.h>` walks the platform's
+  own `va_list` (Apple AArch64's stack slots, the AAPCS64 record on Linux
+  AArch64, the System V record on x86_64).
 
 ## Experimental Transpiler
 A transpiler can be invoked using `hcc -transpile <file>.HC`, it is best effort 

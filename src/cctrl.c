@@ -95,8 +95,7 @@ Map *cctrlCreateLexemeMap(void) {
  * by NULLing it at the end of a function), which drops the only
  * pointer to the child. See `Cctrl.scope_maps`. */
 int cctrlCVariadicABI(Cctrl *cc) {
-    return (cc->flags & CCTRL_C_SOURCE) &&
-           cc->target == TARGET_AARCH64_APPLE_DARWIN;
+    return (cc->flags & CCTRL_C_SOURCE) != 0;
 }
 
 Map *cctrlCreateAstMap(Cctrl *cc) {

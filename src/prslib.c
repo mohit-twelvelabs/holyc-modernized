@@ -341,7 +341,7 @@ Vec *parseParams(Cctrl *cc, s64 terminator, int *has_var_args, int store) {
                 cctrlTokenGet(cc);
                 cctrlTokenGet(cc);
                 pname = cctrlTokenPeek(cc);
-                c_ellipsis = cc->target == TARGET_AARCH64_APPLE_DARWIN;
+                c_ellipsis = 1;   /* on every target */
             }
         }
 
@@ -1583,6 +1583,49 @@ static Ast *parseIdentifierOrFunction(Cctrl *cc,
                        !type->is_intrinsic &&
                        astAapcsClassify(type, &el, &count) == AAPCS_INDIRECT;
         return astI64Type(indirect);
+    }
+
+    if (is_lparen && len == 20 &&
+        !memcmp(name, "__builtin_hcc_va_hfa", 20)) {
+        /* <stdarg.h>, AAPCS64: how a variadic `type` uses the vector
+         * registers. (count << 8) | member size for a float or double
+         * (count 1) or a Homogeneous Floating-point Aggregate, whose
+         * members take one register each; 0 for anything else. */
+        AstType *type = parseTypeName(cc);
+        cctrlTokenExpect(cc, ')');
+        int el = 0, count = 0, hfa = 0;
+        if (type->kind == AST_TYPE_FLOAT) {
+            hfa = (1 << 8) | type->size;
+        } else if ((type->kind == AST_TYPE_CLASS ||
+                    type->kind == AST_TYPE_UNION) && !type->is_intrinsic &&
+                   astAapcsClassify(type, &el, &count) == AAPCS_HFA) {
+            hfa = (count << 8) | el;
+        }
+        return astI64Type(hfa);
+    }
+
+    if (is_lparen && len == 20 &&
+        !memcmp(name, "__builtin_hcc_va_sse", 20)) {
+        /* <stdarg.h>, x86_64 System V: bit i set when eightbyte i of a
+         * variadic `type` travels in an SSE register; 4 when the type is
+         * class MEMORY (over 16 bytes) and comes from the stack. */
+        AstType *type = parseTypeName(cc);
+        cctrlTokenExpect(cc, ')');
+        int sse = 0;
+        if (type->kind == AST_TYPE_FLOAT) {
+            sse = 1;
+        } else if ((type->kind == AST_TYPE_CLASS ||
+                    type->kind == AST_TYPE_UNION) && !type->is_intrinsic) {
+            SysvClass cl[2];
+            int n = 0;
+            if (astSysvClassify(type, cl, &n)) {
+                sse = 4;
+            } else {
+                for (int i = 0; i < n; ++i)
+                    if (cl[i] == SYSV_SSE) sse |= 1 << i;
+            }
+        }
+        return astI64Type(sse);
     }
 
     if ((ast = cctrlGetVar(cc, name, len)) == NULL) {

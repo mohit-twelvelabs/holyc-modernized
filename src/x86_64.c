@@ -913,7 +913,8 @@ static int x86IsByvalStruct(AstType *t) {
 
 static void x86EmitSysvCall(X86Ctx *ctx, IrInstr *instr, Vec *args,
                             AoStr *fname, int indirect,
-                            int holyc_variadic, int var_arg_start)
+                            int holyc_variadic, int var_arg_start,
+                            int variadic)
 {
     u64 n = args ? args->size : 0;
 
@@ -1074,6 +1075,14 @@ static void x86EmitSysvCall(X86Ctx *ctx, IrInstr *instr, Vec *args,
                 stack_off += 8;
             }
         }
+    }
+
+    /* SysV variadic ABI: %al = number of XMM registers used. A C
+     * callee's va_start saves only that many, so a struct of floats
+     * passed through `...` in xmm0 was read back as zero without it. */
+    if (variadic) {
+        x86MirLine(ctx, mir2(ctx->mir, X86MN_MOV, mir_r8(R_RAX),
+                             mir_imm(nsse)));
     }
 
     if (indirect) {
@@ -1969,7 +1978,8 @@ static void x86EmitInstr(X86Ctx *ctx, IrInstr *instr) {
                 }
                 if (use_sysv) {
                     x86EmitSysvCall(ctx, instr, args, fname, indirect,
-                                    holyc_variadic, var_arg_start);
+                                    holyc_variadic, var_arg_start,
+                                    extern_variadic || holyc_variadic);
                     break;
                 }
             }
